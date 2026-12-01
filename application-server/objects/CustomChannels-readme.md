@@ -67,7 +67,18 @@ export CUSTOMCHANNELS_PLAYER_CMD='ffmpeg -nostdin -loglevel warning -i "%URL%" -
    2. Expiry timestamps updated
    3. `status` remains `authenticated`
 
-## 10. Error Handling
+## 10. Unpair (Forget The Account)
+1. Trigger `unpair=true`. Works whether `enable` is true or false.
+2. Expected result:
+   1. Playback stopped, `play=false`, `isPlaying=false`
+   2. `accessToken`, `refreshToken`, `accessExpiresAt`, `refreshExpiresAt` empty
+   3. `channels`, `channelId`, `nowPlaying` and `authUrl` cleared
+   4. `status=ready` (pair again with steps 2-4)
+3. Prefer this over writing empty tokens: clearing `accessToken` while `refreshToken` is still set makes the object
+   fetch a new access token, and a token refresh already in flight would write the tokens back. `unpair` cancels both.
+4. Not configured (no account) = `accessToken` and `refreshToken` both empty.
+
+## 11. Error Handling
 1. Any API failure sets `lastError`.
 2. Common causes:
    1. Unauthorized or expired auth code

@@ -200,6 +200,8 @@ CustomChannels::CustomChannels(string path, Object *parent)
   name = "accessExpiresAt"; elements[name] = accessExpiresAtPtr = std::make_shared<StringControl>(path + "/" + name, this, "", 128, true, false);
   name = "refreshExpiresAt"; elements[name] = refreshExpiresAtPtr = std::make_shared<StringControl>(path + "/" + name, this, "", 128, true, false);
   name = "refreshAccess"; elements[name] = refreshTokenPtr = std::make_shared<BoolControl>(path + "/" + name, this, false, false, true);
+  // Forgets the account (tokens, channels) and stops playback; works while disabled too
+  name = "unpair"; elements[name] = unpairPtr = std::make_shared<BoolControl>(path + "/" + name, this, false, false, true);
  
   name = "zone"; elements[name] = zonePtr = std::make_shared<StringControl>(path + "/" + name, this, "", 128, true, true);
   name = "format"; elements[name] = formatPtr = std::make_shared<StringControl>(path + "/" + name, this, "", 16, true, true);
@@ -926,6 +928,11 @@ void CustomChannels::update(bool sensorsOnly, bool refreshVolatileElements)
     }
     wasEnabled = nowEnabled;
 
+    if (unpairPtr->isModified() && unpairPtr->get()) {
+      unpair();
+      unpairPtr->set(false);
+    }
+
     if (!enabledPtr->get())
     {
       websiteReachablePtr->set(false);
@@ -1104,6 +1111,40 @@ void CustomChannels::runAutomation()
 bool CustomChannels::isAuthenticated() const
 {
   return !accessTokenPtr->get().empty() && !refreshTokenValuePtr->get().empty();
+}
+
+void CustomChannels::unpair()
+{
+  // drops queued requests and makes in-flight responses stale, so a token refresh cannot bring the tokens back
+  cancelPendingWork();
+  if (playback != nullptr)
+    playback->stop();
+  playPtr->set(false);
+  nextPtr->set(false);
+  registerListenerPtr->set(false);
+  exchangeAuthCodePtr->set(false);
+  refreshTokenPtr->set(false);
+  fetchChannelsPtr->set(false);
+  accessTokenPtr->set("");
+  refreshTokenValuePtr->set("");
+  accessExpiresAtPtr->set("");
+  refreshExpiresAtPtr->set("");
+  authCodePtr->reset();
+  authUrlPtr->reset();
+  channelsPtr->reset();
+  channelIdPtr->reset();
+  nowPlayingPtr->reset();
+  lastNowPlaying = json::object();
+  isPlayingPtr->reset();
+  pendingBootstrapRefresh = false;
+  pendingFetchAfterRefresh = false;
+  lastRefreshAttemptAt = {};
+  lastChannelsFetchAt = {};
+  consecutiveAutoNextFailures = 0;
+  lastAutoNextAttemptAt = {};
+  statusPtr->set(client != nullptr && client->isConfigured() ? "ready" : "not_configured");
+  if (client != nullptr && client->isConfigured())
+    lastErrorPtr->set("");
 }
 
 void CustomChannels::setError(const string &msg)

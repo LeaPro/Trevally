@@ -42,6 +42,9 @@ private:
   void syncAlbumArt();
   void clearTrack();
   void handleControls();
+  void requestUnpair();
+  bool stepUnpair();
+  void finishUnpair();
   const char *authStatusToString(int status) const;
   const char *sourceTypeToString(int type) const;
   int sourceTypeFromString(const std::string &type) const;
@@ -105,6 +108,12 @@ private:
   bool libraryRefreshNeeded = true;
   bool libraryFetchInProgress = false;
   json libraryAccumulated = json::array();
+  // An unpair needs the SDK running until it has completed (else the player may still be paired after a restart), and
+  // the SDK ignores an unpair before it has loaded its pairing (auth status unknown). While disabled, the SDK is started
+  // only for the unpair and shut down again afterwards.
+  enum class UnpairState { Idle, WaitingForAuthStatus, Unpairing };
+  UnpairState unpairState = UnpairState::Idle;
+  std::chrono::steady_clock::time_point unpairDeadline{};
 };
 #else
 class Soundtrack final : public LeafObject

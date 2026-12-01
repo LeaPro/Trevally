@@ -85,6 +85,7 @@ private:
   void applyPlayNowResponse(const WorkerResponse &response);
 
   void runAutomation();
+  void unpair();
   void syncTrackElements();
   void startAlbumArtDownload(const std::string &url, const std::string &fallbackUrl);
   bool isAuthenticated() const;
@@ -111,6 +112,7 @@ private:
   std::shared_ptr<StringControl> authCodePtr;
   std::shared_ptr<BoolControl> exchangeAuthCodePtr;
   std::shared_ptr<BoolControl> refreshTokenPtr;
+  std::shared_ptr<BoolControl> unpairPtr;
   std::shared_ptr<BoolControl> fetchChannelsPtr;
   std::shared_ptr<UInt32Control> channelIdPtr;
   std::shared_ptr<StringControl> zonePtr;

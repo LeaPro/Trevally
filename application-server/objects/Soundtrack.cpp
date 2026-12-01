@@ -207,7 +207,20 @@ void Soundtrack::update(bool sensorsOnly, bool refreshVolatileElements)
   if (!nowEnabled)
   {
     websiteReachablePtr->set(false);
-    if (sdkInitialized)
+    if (unpairPtr->isModified() && unpairPtr->get())
+    {
+      requestUnpair();
+      unpairPtr->set(false);
+    }
+    if (stepUnpair())
+    {
+      // the SDK runs only for the unpair: keep it from playing
+      if (controlsApi->is_playing(splayer) != 0)
+      {
+        controlsApi->pause(splayer);
+      }
+    }
+    else if (sdkInitialized)
     {
       shutdownSdk();
     }
@@ -217,7 +230,6 @@ void Soundtrack::update(bool sensorsOnly, bool refreshVolatileElements)
     restorePlayStatePending = false;
     wasEnabled = false;
     clearTrack();
-    syncSensorState();
     return;
   }
 
@@ -266,6 +278,7 @@ void Soundtrack::update(bool sensorsOnly, bool refreshVolatileElements)
   // the SDK drives itself with internal threads.
 
   syncPairingResult();
+  stepUnpair();
   applyRestoredPlayState();
 
   if (sensorsOnly)
@@ -493,6 +506,67 @@ void Soundtrack::syncPairingResult()
   authApi->free_pairing_result(result);
 }
 
+void Soundtrack::requestUnpair()
+{
+  if (unpairState == UnpairState::Idle)
+  {
+    unpairState = UnpairState::WaitingForAuthStatus;
+  }
+  unpairDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+}
+
+// Advances a requested unpair, starting the SDK if needed (when disabled). Returns true while it is still in progress.
+bool Soundtrack::stepUnpair()
+{
+  if (unpairState == UnpairState::Idle)
+  {
+    return false;
+  }
+
+  if (!sdkInitialized || splayer == nullptr)
+  {
+    if (!initializeSdk())
+    {
+      unpairState = UnpairState::Idle;
+      lastErrorPtr->set("Soundtrack unpair failed: SDK could not be started");
+      return false;
+    }
+  }
+
+  const splayer_auth_status_t status = authApi->get_auth_status(splayer);
+  if (status == SPLAYER_AUTH_STATUS_NOT_PAIRED)
+  {
+    finishUnpair();
+    return false;
+  }
+  if (unpairState == UnpairState::WaitingForAuthStatus && status != SPLAYER_AUTH_STATUS_UNKNOWN)
+  {
+    authApi->unpair(splayer);
+    unpairState = UnpairState::Unpairing;
+  }
+
+  if (std::chrono::steady_clock::now() >= unpairDeadline)
+  {
+    unpairState = UnpairState::Idle;
+    lastErrorPtr->set("Soundtrack unpair did not complete");
+    return false;
+  }
+  return true;
+}
+
+// Publishes the unpaired state right away; while disabled, syncSensorState() does not run (no SDK) to do it.
+void Soundtrack::finishUnpair()
+{
+  unpairState = UnpairState::Idle;
+  authStatusPtr->set(authStatusToString(SPLAYER_AUTH_STATUS_NOT_PAIRED));
+  pairedPtr->set(false);
+  lastPairedPtr->set(false);
+  soundzonePtr->set(json::object());
+  libraryPtr->set(json::array());
+  currentSourcePtr->set(json::object());
+  lastErrorPtr->set("");
+}
+
 void Soundtrack::syncTroubles()
 {
   splayer_troubles_array_t *arr = nullptr;
@@ -649,8 +723,9 @@ void Soundtrack::handleControls()
 
   if (unpairPtr->isModified() && unpairPtr->get())
   {
-    authApi->unpair(splayer);
+    requestUnpair();
     unpairPtr->set(false);
+    stepUnpair();
   }
 
   const bool playModified = playPtr->isModified();

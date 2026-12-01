@@ -43,10 +43,13 @@
    3. `deviceId` is populated when available
 
 ## 5. Unpairing
-1. Trigger `unpair=true`.
-2. Expected result:
-   1. `paired=false`
-   2. `authStatus` updates accordingly
+1. Trigger `unpair=true`. Works whether `enable` is true or false.
+2. Expected result (usually within a few seconds; gives up after 30 s with `lastError` set):
+   1. `paired=false`, `lastPaired=false`
+   2. `authStatus=not_paired`
+   3. `soundzone`, `library` and `currentSource` cleared
+3. While `enable=false`, the SDK is started (paused, no playback) only for the unpair and shut down once it has
+   completed, so `sdkReady` is briefly true. `enable` is not changed.
 
 ## 6. Playback
 1. Set `play=true` to start playback.
