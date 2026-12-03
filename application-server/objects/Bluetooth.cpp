@@ -167,6 +167,10 @@ Bluetooth::Bluetooth(std::string path, Object *parent) : LeafObject(path, parent
   // Changes made here are applied to the stream and vice versa. Persisted, so the last level shows while no phone is
   // connected; a connecting phone's stream level (BlueALSA's --initial-volume, or the level the phone restores) replaces it.
   name = "volume"; elements[name] = volumePtr = std::make_shared<UInt32Control>(path + "/" + name, this, 0, 100, 25, "percent");
+  // Silences the phone's stream on the target (BlueALSA PCM mute, which is not sent to the phone), leaving volume and the
+  // phone's own level alone; like soundtrack/mute and customChannels/mute. Kept on the stream while true (also for a phone
+  // that connects meanwhile); reset to false while enable is false.
+  name = "mute"; elements[name] = mutePtr = std::make_shared<BoolControl>(path + "/" + name, this, false/*default*/);
   name = "pairedDevices"; elements[name] = pairedDevicesPtr = std::make_shared<StringSensor>(path + "/" + name, this, ""/*default*/, 1024/*maxLength*/);
   // Devices found by the last scan, "Name (MAC), ..."; refreshed while scan is on
   name = "discoveredDevices"; elements[name] = discoveredDevicesPtr = std::make_shared<StringSensor>(path + "/" + name, this, ""/*default*/, 1024/*maxLength*/);
@@ -537,9 +541,14 @@ void Bluetooth::handleTrackButtons()
   }
 }
 
-// Two-way sync between the volume element (0-100 %) and the BlueALSA PCM Volume (0-127)
+// Two-way sync between the volume element (0-100 %) and the BlueALSA PCM Volume (0-127), and one-way from mute to the
+// PCM's mute flags
 void Bluetooth::syncVolume()
 {
+  if (!enablePtr->get() && mutePtr->get())
+    mutePtr->set(false);
+  mutePtr->isModified(); // clears the flag; the stream's mute is compared with mute below instead
+  const bool muted = mutePtr->get();
   const bool userChanged = volumePtr->isModified(); // clears the flag
   const int v = streamVolume();
   if (v < 0)
@@ -550,7 +559,7 @@ void Bluetooth::syncVolume()
   if (userChanged)
   {
     const int requested = static_cast<int>((volumePtr->get() * 127 + 50) / 100);
-    setStreamVolume(requested);
+    setStreamVolume(requested, muted);
     lastStreamVolume = requested;
     return;
   }
@@ -561,6 +570,9 @@ void Bluetooth::syncVolume()
     volumePtr->set(static_cast<uint32_t>((v * 100 + 63) / 127));
     volumePtr->isModified();
   }
+  // mute changed, or the stream's flags differ from it (a phone that just connected, another BlueALSA client)
+  if (streamMuted() != muted)
+    setStreamVolume(v, muted);
 }
 
 void Bluetooth::update(bool sensorsOnly, bool refreshVolatileElements)
@@ -1028,6 +1040,14 @@ int Bluetooth::streamVolume() const
   return (pcms_.begin()->second.volume >> 8) & 0x7F;
 }
 
+bool Bluetooth::streamMuted() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (pcms_.empty() || !pcms_.begin()->second.hasVolume)
+    return false;
+  return (pcms_.begin()->second.volume & 0x8080) == 0x8080;
+}
+
 std::optional<Bluetooth::Player> Bluetooth::player(const std::string &mac) const
 {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -1217,10 +1237,11 @@ void Bluetooth::setPlayerProperty(const std::string &mac, const char *name, cons
             });
 }
 
-void Bluetooth::setStreamVolume(int volume)
+void Bluetooth::setStreamVolume(int volume, bool muted)
 {
   const uint16_t clamped = static_cast<uint16_t>(volume < 0 ? 0 : volume > 127 ? 127 : volume);
-  const uint16_t packed = static_cast<uint16_t>((clamped << 8) | clamped);
+  const uint16_t channel = static_cast<uint16_t>(clamped | (muted ? 0x80 : 0));
+  const uint16_t packed = static_cast<uint16_t>((channel << 8) | channel);
   std::string pcm;
   {
     // update the cache right away so that a read before BlueALSA's PropertiesChanged doesn't see the old value

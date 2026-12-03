@@ -108,6 +108,7 @@ private:
   bool pairable() const;                           // adapter accepts pairing requests
   std::string streamMac() const;                   // phone that has an A2DP sink stream (BlueALSA PCM), empty when none
   int streamVolume() const;                        // volume of that stream, 0-127 (left channel); -1 when unavailable
+  bool streamMuted() const;                        // both channels of that stream are muted; false when unavailable
   std::optional<Player> player(const std::string &mac) const; // media player of the device, if it has one
 
   // ---- BlueZ / BlueALSA commands (asynchronous) ----
@@ -123,7 +124,7 @@ private:
   void disconnectDevice(const std::string &mac);   // untrusts and disconnects; the device stays paired
   void playerCommand(const std::string &mac, const char *method); // "Play", "Pause", "Next" or "Previous"
   void setPlayerProperty(const std::string &mac, const char *name, const char *value); // "Shuffle" / "Repeat"
-  void setStreamVolume(int volume);                // 0-127, both channels, unmuted
+  void setStreamVolume(int volume, bool muted);    // 0-127, both channels
 
   // ---- D-Bus plumbing (worker thread unless noted) ----
   void busMain();
@@ -165,6 +166,7 @@ private:
   std::shared_ptr<StringControl> removeDevicePtr;
   std::shared_ptr<StringControl> requestConnectPtr;
   std::shared_ptr<UInt32Control> volumePtr;
+  std::shared_ptr<BoolControl> mutePtr;
   std::shared_ptr<StringSensor> pairedDevicesPtr;
   std::shared_ptr<StringSensor> discoveredDevicesPtr;
   std::shared_ptr<StringSensor> connectedDevicePtr;
