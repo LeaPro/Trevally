@@ -61,11 +61,19 @@ export CUSTOMCHANNELS_PLAYER_CMD='ffmpeg -nostdin -loglevel warning -i "%URL%" -
    2. `isPlaying=false`
 
 ## 9. Refresh Token
-1. Trigger `refreshAccess=true`.
-2. Expected result:
+1. While enabled, the object refreshes the tokens itself: 5 minutes before `accessExpiresAt` (every 20 minutes when
+   that is unknown), at enable/startup, and right away when a request is answered "Expired access token". Access tokens
+   last 24 hours, refresh tokens 7 days; every refresh returns a new pair (so the sign-in lasts as long as the panel is
+   enabled and online at least once a week) and revokes the old access token. A request that was sent with a token a
+   refresh has replaced since is sent again with the new one, without an error.
+2. Trigger `refreshAccess=true` to refresh now.
+3. Expected result:
    1. New access and refresh token pair stored
    2. Expiry timestamps updated
    3. `status` remains `authenticated`
+4. When the server rejects the refresh token (expired, `refreshExpiresAt` passed, or revoked): tokens, `channels` and
+   `nowPlaying` cleared, playback stopped, `status=auth_required`, `lastError` = the server's message (e.g.
+   `Expired refresh_token. User must reauthorize`). The user must sign in again (steps 2-4); `channelId` is kept.
 
 ## 10. Unpair (Forget The Account)
 1. Trigger `unpair=true`. Works whether `enable` is true or false.
@@ -78,15 +86,29 @@ export CUSTOMCHANNELS_PLAYER_CMD='ffmpeg -nostdin -loglevel warning -i "%URL%" -
    fetch a new access token, and a token refresh already in flight would write the tokens back. `unpair` cancels both.
 4. Not configured (no account) = `accessToken` and `refreshToken` both empty.
 
-## 11. Error Handling
-1. Any API failure sets `lastError`.
+## 11. Status
+1. `not_configured` - no developer key in the firmware (not a user problem).
+2. `ready` - no account; sign in with steps 2-4.
+3. `awaiting_user_authorization` - signing in, waiting for step 3.
+4. `authenticated` - signed in. Temporary problems (provider unreachable, failed requests) do not change it; see
+   `websiteReachable` and `lastError`.
+5. `auth_required` - sign-in failed or expired; the user must sign in again. Also set from the device clock when
+   `refreshExpiresAt` has passed (at startup and while disabled); the tokens are only cleared once the server confirms
+   it when enabled. After the server rejects the sign-in, the persisted `reauthRequired=true` keeps `status` at
+   `auth_required` across restarts (instead of `ready`) until signing in again or `unpair`.
+
+## 12. Error Handling
+1. Any API failure sets `lastError`. The server answers failures with HTTP 200 and
+   `{"status":"failed","message":...}`; the message is shown in `lastError`.
 2. Common causes:
    1. Unauthorized or expired auth code
-   2. Expired refresh token
-   3. Invalid developer key
-   4. Cancelled account
+   2. Expired refresh token (`status=auth_required`, see 9.4)
+   3. Expired access token (renewed automatically, see 9.1)
+   4. Invalid developer key
+   5. Cancelled account
 3. Recovery:
    1. If refresh fails due to expiry, rerun register -> authorize -> exchange flow.
+   2. A failed channels fetch is retried automatically after 30 seconds.
 
 ## Operational Notes
 1. `awaiting_user_authorization` after register is expected and indicates step 3 is pending.

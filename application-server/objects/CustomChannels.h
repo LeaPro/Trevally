@@ -59,6 +59,7 @@ private:
     bool forceNext = false;
     CustomChannelsClient::Response apiResponse;
     std::string localError;
+    std::string accessToken; // the token the request was sent with
     uint32_t channelId = 0;
   };
 
@@ -86,6 +87,11 @@ private:
 
   void runAutomation();
   void unpair();
+  void clearAccount();
+  void requireReauth(const std::string &msg);
+  bool handleAccessTokenRejected(const WorkerResponse &response);
+  bool sentWithReplacedToken(const WorkerResponse &response) const;
+  bool refreshTokenExpired() const;
   void syncTrackElements();
   void startAlbumArtDownload(const std::string &url, const std::string &fallbackUrl);
   bool isAuthenticated() const;
@@ -93,6 +99,7 @@ private:
   void setError(const std::string &msg);
 
   std::shared_ptr<StringSensor> statusPtr;
+  std::shared_ptr<BoolControl> reauthRequiredPtr;
   std::shared_ptr<StringSensor> lastErrorPtr;
   std::shared_ptr<StringSensor> authUrlPtr;
   std::shared_ptr<JsonSensor> channelsPtr;
@@ -140,6 +147,8 @@ private:
   uint32_t consecutiveAutoNextFailures = 0;
   std::chrono::steady_clock::time_point lastRefreshAttemptAt{};
   std::chrono::steady_clock::time_point lastChannelsFetchAt{};
+  std::chrono::steady_clock::time_point channelsRetryAt{}; // no automatic channels fetch before this, after a failed one
+  std::chrono::steady_clock::time_point lastRefreshSuccessAt{};
   std::chrono::steady_clock::time_point lastAutoNextAttemptAt{};
   std::chrono::steady_clock::time_point lastVolumeRestoreAttemptAt{};
   std::chrono::steady_clock::time_point lastWebsiteReachabilityCheckAt{};

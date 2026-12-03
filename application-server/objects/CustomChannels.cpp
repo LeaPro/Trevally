@@ -4,11 +4,14 @@
 #include "ExternalServiceName.h"
 #include <Common.h>
 
+#include <algorithm>
+#include <cctype>
 #include <csignal>
 #include <cstdlib>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <string>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -43,10 +46,52 @@ namespace {
   using Minutes = std::chrono::minutes;
 
   constexpr auto autoRefreshInterval = Minutes(20);
+  constexpr auto accessRefreshLeadTime = Minutes(5);    // refresh this long before accessExpiresAt
+  constexpr auto expiringRefreshRetryDelay = Seconds(30);
   constexpr auto autoChannelsFetchInterval = Minutes(15);
+  constexpr auto channelsRetryDelay = Seconds(30);
+  constexpr auto accessRejectAfterRefreshGrace = Seconds(60);
   constexpr auto autoNextRetryDelay = Seconds(1);
   constexpr auto websiteReachabilityProbeInterval = Seconds(2);
   constexpr uint32_t maxAutoNextFailures = 5;
+
+  // The server reports errors as HTTP 200 with {"status":"failed","message":...}, e.g.
+  // "Expired refresh_token. User must reauthorize", "Unauthorized refresh_token", "Expired access token".
+  bool serverRejected(const CustomChannelsClient::Response &r)
+  {
+    if (!r.transportOk)
+      return false;
+    if (r.httpStatus == 401 || r.httpStatus == 403)
+      return true;
+    return r.httpStatus >= 200 && r.httpStatus < 300 && jsonStringOrEmpty(r.body, "status") == "failed";
+  }
+
+  bool accessTokenRejected(const CustomChannelsClient::Response &r)
+  {
+    if (!serverRejected(r))
+      return false;
+    if (r.httpStatus == 401 || r.httpStatus == 403)
+      return true;
+    string message = jsonStringOrEmpty(r.body, "message");
+    std::transform(message.begin(), message.end(), message.begin(), [](unsigned char c) { return std::tolower(c); });
+    return message.find("access token") != string::npos || message.find("access_token") != string::npos;
+  }
+
+  // Parses the server's UTC timestamps, e.g. "2026-11-07T22:10:02.550679Z"
+  bool parseUtcTimestamp(const string &text, std::chrono::system_clock::time_point &out)
+  {
+    std::tm tm{};
+    if (std::sscanf(text.c_str(), "%4d-%2d-%2dT%2d:%2d:%2d",
+                    &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6)
+      return false;
+    tm.tm_year -= 1900;
+    tm.tm_mon -= 1;
+    const time_t t = timegm(&tm);
+    if (t == static_cast<time_t>(-1))
+      return false;
+    out = std::chrono::system_clock::from_time_t(t);
+    return true;
+  }
 
   std::string chooseIdentifier()
   {
@@ -186,6 +231,9 @@ CustomChannels::CustomChannels(string path, Object *parent)
 
   name = "enable"; elements[name] = enabledPtr = std::make_shared<BoolControl>(path + "/" + name, this, false);
   name = "status"; elements[name] = statusPtr = std::make_shared<StringSensor>(path + "/" + name, this, "not_configured", 64);
+  // Persisted: the sign-in was rejected (e.g. expired) and the user must sign in again, so that status is still
+  // auth_required rather than ready after a restart, when the tokens are gone. Cleared by signing in or unpair.
+  name = "reauthRequired"; elements[name] = reauthRequiredPtr = std::make_shared<BoolControl>(path + "/" + name, this, false);
   name = "lastError"; elements[name] = lastErrorPtr = std::make_shared<StringSensor>(path + "/" + name, this, "", 1024);
   name = "websiteReachable"; elements[name] = websiteReachablePtr = std::make_shared<BoolSensor>(path + "/" + name, this, false);
 
@@ -263,10 +311,12 @@ void CustomChannels::loadConfiguration()
   }
 
   if (isAuthenticated()) {
-    statusPtr->set("authenticated");
+    // Expired while the device was off: not authenticated, though the server only confirms it (and the tokens are
+    // only dropped) when enabled; the bootstrap refresh still runs then.
+    statusPtr->set(refreshTokenExpired() ? "auth_required" : "authenticated");
     pendingBootstrapRefresh = true;
   } else {
-    statusPtr->set("ready");
+    statusPtr->set(reauthRequiredPtr->get() ? "auth_required" : "ready");
   }
   lastErrorPtr->set("");
 }
@@ -363,6 +413,7 @@ void CustomChannels::workerLoop()
     response.fromAutomation = request.fromAutomation;
     response.forceNext = request.forceNext;
     response.channelId = request.channelId;
+    response.accessToken = request.accessToken;
 
     if (client == nullptr || !client->isConfigured()) {
       response.localError = "Custom Channels client unavailable";
@@ -632,6 +683,10 @@ void CustomChannels::applyExchangeAuthCodeResponse(const WorkerResponse &respons
   refreshExpiresAtPtr->set(refreshExpiresAt);
 
   statusPtr->set("authenticated");
+  reauthRequiredPtr->set(false);
+  channelsRetryAt = {};
+  lastRefreshAttemptAt = Clock::now(); // fresh tokens: no refresh needed (it would revoke the access token)
+  lastRefreshSuccessAt = Clock::now();
   setError("");
 }
 
@@ -651,17 +706,10 @@ void CustomChannels::applyRefreshTokenResponse(const WorkerResponse &response)
       (response.apiResponse.error.empty() ? "token refresh failed" : response.apiResponse.error) :
       apiMessage);
 
-    // Keep existing tokens for transient transport/service failures.
-    // Only force re-auth when the provider explicitly rejects credentials.
-    const bool authRejected = response.apiResponse.transportOk &&
-      (response.apiResponse.httpStatus == 401 || response.apiResponse.httpStatus == 403);
-    if (authRejected) {
-      accessTokenPtr->set("");
-      refreshTokenValuePtr->set("");
-      accessExpiresAtPtr->set("");
-      refreshExpiresAtPtr->set("");
-      statusPtr->set("auth_required");
-      pendingBootstrapRefresh = false;
+    // Keep existing tokens for transient transport/service failures; a rejection by the server means the refresh token
+    // is no good any more (expired or revoked) and the user must sign in again.
+    if (serverRejected(response.apiResponse)) {
+      requireReauth(lastErrorPtr->get());
     } else {
       pendingBootstrapRefresh = !refreshTokenValuePtr->get().empty();
     }
@@ -685,6 +733,8 @@ void CustomChannels::applyRefreshTokenResponse(const WorkerResponse &response)
 
   statusPtr->set("authenticated");
   pendingFetchAfterRefresh = true;
+  channelsRetryAt = {};
+  lastRefreshSuccessAt = Clock::now();
   setError("");
 }
 
@@ -694,6 +744,12 @@ void CustomChannels::applyFetchChannelsResponse(const WorkerResponse &response)
 
   if (!response.localError.empty()) {
     setError(response.localError);
+    channelsRetryAt = Clock::now() + channelsRetryDelay;
+    return;
+  }
+
+  if (sentWithReplacedToken(response)) {
+    enqueueFetchChannels(true);
     return;
   }
 
@@ -702,6 +758,8 @@ void CustomChannels::applyFetchChannelsResponse(const WorkerResponse &response)
     setError(apiMessage.empty() ?
       (response.apiResponse.error.empty() ? "fetch channels failed" : response.apiResponse.error) :
       apiMessage);
+    channelsRetryAt = Clock::now() + channelsRetryDelay;
+    handleAccessTokenRejected(response);
     return;
   }
 
@@ -738,12 +796,20 @@ void CustomChannels::applyPlayNowResponse(const WorkerResponse &response)
     return;
   }
 
+  if (sentWithReplacedToken(response)) {
+    enqueuePlayNow(response.forceNext, response.fromAutomation);
+    return;
+  }
+
   if (!response.apiResponse.transportOk || !jsonStatusSuccess(response.apiResponse.body)) {
     const string apiMessage = jsonStringOrEmpty(response.apiResponse.body, "message");
     setError(apiMessage.empty() ?
       (response.apiResponse.error.empty() ? "now playing request failed" : response.apiResponse.error) :
       apiMessage);
-    markAutoFailure();
+    // an expired access token is renewed; play stays requested, so playback starts once it has been
+    if (!handleAccessTokenRejected(response)) {
+      markAutoFailure();
+    }
     return;
   }
 
@@ -961,6 +1027,10 @@ void CustomChannels::update(bool sensorsOnly, bool refreshVolatileElements)
       pendingBootstrapRefresh = false;
       consecutiveAutoNextFailures = 0;
       lastAutoNextAttemptAt = {};
+      // the refresh token can expire while disabled (nothing refreshes it then)
+      if (statusPtr->get() == "authenticated" && refreshTokenExpired()) {
+        statusPtr->set("auth_required");
+      }
       return;
     }
     if (registerListenerPtr->isModified() && registerListenerPtr->get()) {
@@ -1079,17 +1149,23 @@ void CustomChannels::runAutomation()
       }
     }
   } else if (isAuthenticated()) {
-    if (lastRefreshAttemptAt.time_since_epoch().count() == 0 ||
-        (now - lastRefreshAttemptAt) >= autoRefreshInterval) {
+    // Tokens last a day and a refresh revokes the access token in use, so refresh only when it is about to expire
+    // (every autoRefreshInterval when the expiry is unknown)
+    const auto sinceRefresh = now - lastRefreshAttemptAt;
+    std::chrono::system_clock::time_point accessExpiresAt;
+    const bool refreshDue = parseUtcTimestamp(accessExpiresAtPtr->get(), accessExpiresAt) ?
+      std::chrono::system_clock::now() >= accessExpiresAt - accessRefreshLeadTime && sinceRefresh >= expiringRefreshRetryDelay :
+      sinceRefresh >= autoRefreshInterval;
+    if (refreshDue) {
       if (!hasPendingOrInFlight(WorkerRequestKind::RefreshToken)) {
         enqueueRefreshToken(true);
       }
     }
 
-    const bool channelsDue = pendingFetchAfterRefresh ||
+    const bool channelsDue = now >= channelsRetryAt && (pendingFetchAfterRefresh ||
       lastChannelsFetchAt.time_since_epoch().count() == 0 ||
                (now - lastChannelsFetchAt) >= autoChannelsFetchInterval ||
-               channelsPtr->get().empty();
+               channelsPtr->get().empty());
     if (channelsDue && !hasPendingOrInFlight(WorkerRequestKind::FetchChannels)) {
       enqueueFetchChannels(true);
     }
@@ -1115,6 +1191,19 @@ bool CustomChannels::isAuthenticated() const
 
 void CustomChannels::unpair()
 {
+  clearAccount();
+  reauthRequiredPtr->set(false);
+  channelIdPtr->reset();
+  authCodePtr->reset();
+  authUrlPtr->reset();
+  statusPtr->set(client != nullptr && client->isConfigured() ? "ready" : "not_configured");
+  if (client != nullptr && client->isConfigured())
+    lastErrorPtr->set("");
+}
+
+// Forgets the tokens and what was fetched with them, and stops playback
+void CustomChannels::clearAccount()
+{
   // drops queued requests and makes in-flight responses stale, so a token refresh cannot bring the tokens back
   cancelPendingWork();
   if (playback != nullptr)
@@ -1129,22 +1218,60 @@ void CustomChannels::unpair()
   refreshTokenValuePtr->set("");
   accessExpiresAtPtr->set("");
   refreshExpiresAtPtr->set("");
-  authCodePtr->reset();
-  authUrlPtr->reset();
   channelsPtr->reset();
-  channelIdPtr->reset();
   nowPlayingPtr->reset();
   lastNowPlaying = json::object();
   isPlayingPtr->reset();
   pendingBootstrapRefresh = false;
   pendingFetchAfterRefresh = false;
   lastRefreshAttemptAt = {};
+  lastRefreshSuccessAt = {};
   lastChannelsFetchAt = {};
+  channelsRetryAt = {};
   consecutiveAutoNextFailures = 0;
   lastAutoNextAttemptAt = {};
-  statusPtr->set(client != nullptr && client->isConfigured() ? "ready" : "not_configured");
-  if (client != nullptr && client->isConfigured())
-    lastErrorPtr->set("");
+}
+
+// The server rejected the refresh token: the user must sign in again. channelId is kept for after that.
+void CustomChannels::requireReauth(const string &msg)
+{
+  clearAccount();
+  reauthRequiredPtr->set(true);
+  statusPtr->set("auth_required");
+  setError(msg.empty() ? "Sign-in expired; user must reauthorize" : msg);
+}
+
+// When the server rejected the access token a request was sent with, drops it so that runAutomation() gets a new one
+// with the refresh token right away. Not when a refresh just gave it (the server would only reject it again).
+bool CustomChannels::handleAccessTokenRejected(const WorkerResponse &response)
+{
+  if (!accessTokenRejected(response.apiResponse) || response.accessToken != accessTokenPtr->get() ||
+      refreshTokenValuePtr->get().empty()) {
+    return false;
+  }
+  if (lastRefreshSuccessAt.time_since_epoch().count() != 0 &&
+      Clock::now() - lastRefreshSuccessAt < accessRejectAfterRefreshGrace) {
+    return false;
+  }
+  accessTokenPtr->set("");
+  pendingBootstrapRefresh = true;
+  lastRefreshAttemptAt = {};
+  return true;
+}
+
+// The server rejected the access token a request was sent with, but a refresh has replaced (and so revoked) that
+// token since: not an error, the request is to be sent again with the new one
+bool CustomChannels::sentWithReplacedToken(const WorkerResponse &response) const
+{
+  return accessTokenRejected(response.apiResponse) && !accessTokenPtr->get().empty() &&
+    response.accessToken != accessTokenPtr->get();
+}
+
+// Only from the device clock, so the server has the last word (see loadConfiguration())
+bool CustomChannels::refreshTokenExpired() const
+{
+  std::chrono::system_clock::time_point expiresAt;
+  return parseUtcTimestamp(refreshExpiresAtPtr->get(), expiresAt) && std::chrono::system_clock::now() >= expiresAt;
 }
 
 void CustomChannels::setError(const string &msg)
