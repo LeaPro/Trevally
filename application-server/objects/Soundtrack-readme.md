@@ -27,6 +27,8 @@
 19. `library` - library metadata.
 20. `troubles` - diagnostics from the SDK.
 21. `lastError` - last error message.
+22. `playbackState` - `playing`, `paused`, `stopped`, or `loading` (see 6.4).
+23. `libraryState` - `loaded`, `loading`, `error` or `unavailable` (see 7.6).
 
 ## 3. Enable and Disable
 1. Set `enable=false` to stop Soundtrack and release the shared audio backend.
@@ -58,6 +60,13 @@
    1. `isPlaying` reflects active playback
    2. `isPaused` reflects paused playback
    3. `currentTrack` updates with the current item metadata
+4. `playbackState` is what a UI should show:
+   1. `loading` from `play`, `play=false`, `next` or a play-from with `playFromNow` until it has taken effect (for
+      play, next and play-from: the track's position advances, i.e. the audio comes through), and while playing but
+      the position has not moved for 3 s (buffering)
+   2. `playing`, `paused` or `stopped` otherwise (`stopped` while `enable=false`)
+   3. `loading` ends after at most 15 s; the actual state is shown then and `lastError` is set (unless it already
+      holds an error)
 
 ## 7. Skip And Play-From
 1. Trigger `next=true` to skip to the next track.
@@ -67,6 +76,9 @@
    1. `playlist` requires a playlist ID.
    2. `schedule` requires a schedule ID.
 5. If a playlist ID is sent with `schedule` (or vice versa), the request may be rejected or appear ignored.
+6. `libraryState` tells an empty `library` from one still being fetched: `loading` until it has been fetched after
+   enable / pairing (`loaded`, even when empty); `error` when fetching has kept failing for 10 s (it is retried);
+   `unavailable` while `enable=false` or not paired.
 
 ## 8. Volume
 1. Set `volume` to a value between `0` and `100`.

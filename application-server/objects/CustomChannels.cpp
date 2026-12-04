@@ -12,6 +12,8 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <fstream>
+#include <glob.h>
 #include <string>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -205,7 +207,59 @@ public:
     return false;
   }
 
+  // The player outputs audio: an ALSA playback stream of one of its processes is running. Where the kernel has no
+  // /proc/asound (e.g. a host build), whether the player runs.
+  bool audioRunning()
+  {
+    if (!isRunning()) {
+      return false;
+    }
+    glob_t found{};
+    if (glob("/proc/asound/card*/pcm*p/sub*/status", 0, nullptr, &found) != 0) {
+      globfree(&found);
+      return access("/proc/asound", F_OK) != 0;
+    }
+    bool running = false;
+    for (size_t i = 0; i < found.gl_pathc && !running; ++i) {
+      std::ifstream status(found.gl_pathv[i]);
+      string line;
+      bool stateRunning = false;
+      pid_t owner = -1;
+      while (std::getline(status, line)) {
+        if (line.rfind("state:", 0) == 0) {
+          stateRunning = line.find("RUNNING") != string::npos;
+        } else if (line.rfind("owner_pid", 0) == 0) {
+          const size_t colon = line.find(':');
+          if (colon != string::npos) {
+            owner = static_cast<pid_t>(std::atoi(line.c_str() + colon + 1));
+          }
+        }
+      }
+      running = stateRunning && owner > 0 && processGroup(owner) == pid;
+    }
+    globfree(&found);
+    return running;
+  }
+
 private:
+  // process group of a process, -1 when unknown. /proc/<pid>/stat: "pid (comm) state ppid pgrp ..."; comm may hold spaces
+  static pid_t processGroup(pid_t p)
+  {
+    std::ifstream stat("/proc/" + std::to_string(p) + "/stat");
+    string text;
+    std::getline(stat, text);
+    const size_t end = text.rfind(')');
+    if (end == string::npos) {
+      return -1;
+    }
+    char state = 0;
+    int ppid = 0, pgrp = -1;
+    if (std::sscanf(text.c_str() + end + 1, " %c %d %d", &state, &ppid, &pgrp) != 3) {
+      return -1;
+    }
+    return static_cast<pid_t>(pgrp);
+  }
+
   void signalPlayback(int signo)
   {
     if (pid <= 0) {
@@ -230,6 +284,8 @@ CustomChannels::CustomChannels(string path, Object *parent)
   string name;
 
   name = "enable"; elements[name] = enabledPtr = std::make_shared<BoolControl>(path + "/" + name, this, false);
+  // status: not_configured (no account), awaiting_user_authorization, authenticated, auth_required (sign in again),
+  // firmware_error (the firmware lacks the developer key)
   name = "status"; elements[name] = statusPtr = std::make_shared<StringSensor>(path + "/" + name, this, "not_configured", 64);
   // Persisted: the sign-in was rejected (e.g. expired) and the user must sign in again, so that status is still
   // auth_required rather than ready after a restart, when the tokens are gone. Cleared by signing in or unpair.
@@ -271,6 +327,13 @@ CustomChannels::CustomChannels(string path, Object *parent)
   // URL the trackAlbumArt image was fetched from (albumart_large, or albumart_small when that is what was downloaded); empty whenever trackAlbumArt is
   name = "trackAlbumArtUrl"; elements[name] = trackAlbumArtUrlPtr = std::make_shared<StringSensor>(path + "/" + name, this, "", 1024);
   name = "isPlaying"; elements[name] = isPlayingPtr = std::make_shared<BoolSensor>(path + "/" + name, this, false);
+  // playbackState: "playing" while the stream's audio is output, "loading" from play or next until it is (also between
+  // tracks), for at most 15 s (then lastError is set), "stopped" otherwise, also while the provider is unreachable
+  // (websiteReachable=false; playback resumes by itself) or no channelId is set. Custom Channels has no pause.
+  name = "playbackState"; elements[name] = playbackStatePtr = std::make_shared<StringSensor>(path + "/" + name, this, "stopped", 16);
+  // libraryState: "loaded" once channels has been fetched (it may be empty), "loading" before that, "error" when fetching
+  // failed (retried automatically), "unavailable" while not enabled or not signed in.
+  name = "libraryState"; elements[name] = libraryStatePtr = std::make_shared<StringSensor>(path + "/" + name, this, "unavailable", 16);
   name = "play"; elements[name] = playPtr = std::make_shared<BoolControl>(path + "/" + name, this, false, true, true);
   name = "next"; elements[name] = nextPtr = std::make_shared<BoolControl>(path + "/" + name, this, false, false, true);
   name = "volume"; elements[name] = volumePtr = std::make_shared<UInt32Control>(path + "/" + name, this, 0, 100, 100, "percent", true, true);
@@ -305,8 +368,8 @@ void CustomChannels::loadConfiguration()
 
   client = std::make_unique<CustomChannelsClient>(apiUrl, developerKey);
   if (!client->isConfigured()) {
-    statusPtr->set("not_configured");
-    setError("Custom Channels is not configured. Set CUSTOMCHANNELS_DEVELOPER_KEY and optionally CUSTOMCHANNELS_API_URL");
+    statusPtr->set("firmware_error");
+    setError("Custom Channels is missing its developer key in the firmware. Set CUSTOMCHANNELS_DEVELOPER_KEY and optionally CUSTOMCHANNELS_API_URL");
     return;
   }
 
@@ -316,7 +379,7 @@ void CustomChannels::loadConfiguration()
     statusPtr->set(refreshTokenExpired() ? "auth_required" : "authenticated");
     pendingBootstrapRefresh = true;
   } else {
-    statusPtr->set(reauthRequiredPtr->get() ? "auth_required" : "ready");
+    statusPtr->set(reauthRequiredPtr->get() ? "auth_required" : "not_configured");
   }
   lastErrorPtr->set("");
 }
@@ -745,6 +808,7 @@ void CustomChannels::applyFetchChannelsResponse(const WorkerResponse &response)
   if (!response.localError.empty()) {
     setError(response.localError);
     channelsRetryAt = Clock::now() + channelsRetryDelay;
+    channelsFetchFailed = true;
     return;
   }
 
@@ -759,7 +823,10 @@ void CustomChannels::applyFetchChannelsResponse(const WorkerResponse &response)
       (response.apiResponse.error.empty() ? "fetch channels failed" : response.apiResponse.error) :
       apiMessage);
     channelsRetryAt = Clock::now() + channelsRetryDelay;
-    handleAccessTokenRejected(response);
+    // an expired access token is renewed and the fetch repeated: still loading rather than failed
+    if (!handleAccessTokenRejected(response)) {
+      channelsFetchFailed = true;
+    }
     return;
   }
 
@@ -769,6 +836,8 @@ void CustomChannels::applyFetchChannelsResponse(const WorkerResponse &response)
 
   lastChannelsFetchAt = Clock::now();
   pendingFetchAfterRefresh = false;
+  channelsLoaded = true;
+  channelsFetchFailed = false;
   setError("");
 }
 
@@ -776,6 +845,7 @@ void CustomChannels::applyPlayNowResponse(const WorkerResponse &response)
 {
   if (response.forceNext) {
     nextPtr->set(false);
+    nextPending = false;
   }
 
   auto markAutoFailure = [&]() {
@@ -797,7 +867,9 @@ void CustomChannels::applyPlayNowResponse(const WorkerResponse &response)
   }
 
   if (sentWithReplacedToken(response)) {
-    enqueuePlayNow(response.forceNext, response.fromAutomation);
+    if (enqueuePlayNow(response.forceNext, response.fromAutomation) && response.forceNext) {
+      nextPending = true;
+    }
     return;
   }
 
@@ -976,6 +1048,8 @@ void CustomChannels::update(bool sensorsOnly, bool refreshVolatileElements)
   (void)refreshVolatileElements;
   drainWorkerResponses();
   syncTrackElements();
+  updatePlaybackState();
+  updateLibraryState();
 
   const bool nowEnabled = enabledPtr->get();
 
@@ -1027,6 +1101,9 @@ void CustomChannels::update(bool sensorsOnly, bool refreshVolatileElements)
       pendingBootstrapRefresh = false;
       consecutiveAutoNextFailures = 0;
       lastAutoNextAttemptAt = {};
+      nextPending = false;
+      channelsLoaded = false;
+      channelsFetchFailed = false;
       // the refresh token can expire while disabled (nothing refreshes it then)
       if (statusPtr->get() == "authenticated" && refreshTokenExpired()) {
         statusPtr->set("auth_required");
@@ -1054,6 +1131,7 @@ void CustomChannels::update(bool sensorsOnly, bool refreshVolatileElements)
         // Treat explicit user play as a fresh recovery attempt.
         consecutiveAutoNextFailures = 0;
         lastAutoNextAttemptAt = {};
+        loadingTimeout.restart();
         enqueuePlayNow(false, false);
       } else {
         if (playback != nullptr && !playback->stop()) {
@@ -1063,7 +1141,8 @@ void CustomChannels::update(bool sensorsOnly, bool refreshVolatileElements)
     }
 
     if (nextPtr->isModified() && nextPtr->get()) {
-      enqueuePlayNow(true, false);
+      nextPending = enqueuePlayNow(true, false);
+      loadingTimeout.restart();
     }
 
     if (volumePtr->isModified()) {
@@ -1196,7 +1275,7 @@ void CustomChannels::unpair()
   channelIdPtr->reset();
   authCodePtr->reset();
   authUrlPtr->reset();
-  statusPtr->set(client != nullptr && client->isConfigured() ? "ready" : "not_configured");
+  statusPtr->set(client != nullptr && client->isConfigured() ? "not_configured" : "firmware_error");
   if (client != nullptr && client->isConfigured())
     lastErrorPtr->set("");
 }
@@ -1230,6 +1309,46 @@ void CustomChannels::clearAccount()
   channelsRetryAt = {};
   consecutiveAutoNextFailures = 0;
   lastAutoNextAttemptAt = {};
+  nextPending = false;
+  channelsLoaded = false;
+  channelsFetchFailed = false;
+}
+
+// See the playbackState element
+void CustomChannels::updatePlaybackState()
+{
+  const auto now = Clock::now();
+  const bool enabled = enabledPtr->get();
+  if (!enabled) {
+    nextPending = false;
+  }
+  const bool audio = enabled && playback != nullptr && playback->audioRunning();
+  const bool unreachable = websiteReachabilityKnown && !lastWebsiteReachable;
+  const PlaybackState actual = audio ? PlaybackState::Playing : PlaybackState::Stopped;
+  const bool loading = enabled && playPtr->get() && channelIdPtr->get() != 0 && !unreachable && (nextPending || !audio);
+  bool timedOut = false;
+  const PlaybackState state = loadingTimeout.apply(loading ? PlaybackState::Loading : actual, actual, now, timedOut);
+  if (timedOut) {
+    nextPending = false;
+    if (lastErrorPtr->get().empty()) {
+      setError("Custom Channels playback did not start within 15 s");
+    }
+  }
+  playbackStatePtr->set(toString(state));
+}
+
+// See the libraryState element
+void CustomChannels::updateLibraryState()
+{
+  LibraryState state = LibraryState::Loading;
+  if (!enabledPtr->get() || refreshTokenValuePtr->get().empty()) {
+    state = LibraryState::Unavailable;
+  } else if (channelsLoaded) {
+    state = LibraryState::Loaded;
+  } else if (channelsFetchFailed) {
+    state = LibraryState::Error;
+  }
+  libraryStatePtr->set(toString(state));
 }
 
 // The server rejected the refresh token: the user must sign in again. channelId is kept for after that.

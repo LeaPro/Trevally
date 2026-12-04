@@ -2,6 +2,7 @@
 #include "AlbumArtFiles.h"
 #include "ExternalServiceName.h"
 #include <Common.h>
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <thread>
@@ -56,6 +57,13 @@ Soundtrack::Soundtrack(string path, Object *parent)
   name = "trackDuration"; elements[name] = trackDurationPtr = std::make_shared<UInt32Sensor>(path + "/" + name, this, 0, __UINT32_MAX__, 0, "s");
   name = "trackPosition"; elements[name] = trackPositionPtr = std::make_shared<UInt32Sensor>(path + "/" + name, this, 0, __UINT32_MAX__, 0, "s");
   name = "isPlaying"; elements[name] = isPlayingPtr = std::make_shared<BoolSensor>(path + "/" + name, this, false);
+  // playbackState: "playing" (the track's position advances), "paused", "stopped", or "loading" from a play, pause, next or
+  // play-from command until it has taken effect, and while playing but the position has not moved for 3 s (buffering);
+  // loading lasts at most 15 s (then lastError is set). "stopped" while not enabled.
+  name = "playbackState"; elements[name] = playbackStatePtr = std::make_shared<StringSensor>(path + "/" + name, this, "stopped", 16);
+  // libraryState: "loaded" once library has been fetched (it may be empty), "loading" before that (also while the SDK starts),
+  // "error" when fetching has kept failing for 10 s (retried automatically), "unavailable" while not enabled or not paired.
+  name = "libraryState"; elements[name] = libraryStatePtr = std::make_shared<StringSensor>(path + "/" + name, this, "unavailable", 16);
   name = "play"; elements[name] = playPtr = std::make_shared<BoolControl>(path + "/" + name, this, false, true, true);
   name = "next"; elements[name] = nextPtr = std::make_shared<BoolControl>(path + "/" + name, this, false, false, true);
   name = "volume"; elements[name] = volumePtr = std::make_shared<UInt32Control>(path + "/" + name, this, 0, 100, 100, "percent");
@@ -230,6 +238,16 @@ void Soundtrack::update(bool sensorsOnly, bool refreshVolatileElements)
     restorePlayStatePending = false;
     wasEnabled = false;
     clearTrack();
+    pendingCommand = PendingCommand::None;
+    loadingTimeout.restart();
+    // the SDK is recreated when enabled again: fetch the library anew then
+    wasPaired = false;
+    libraryRefreshNeeded = true;
+    libraryFetchInProgress = false;
+    libraryLoaded = false;
+    libraryFetchFailed = false;
+    playbackStatePtr->set(toString(PlaybackState::Stopped));
+    libraryStatePtr->set(toString(LibraryState::Unavailable));
     return;
   }
 
@@ -256,6 +274,7 @@ void Soundtrack::update(bool sensorsOnly, bool refreshVolatileElements)
     restorePlayStatePending = playPtr->get();
     if (!initializeSdk())
     {
+      libraryStatePtr->set(toString(LibraryState::Error));
       return;
     }
   }
@@ -265,6 +284,7 @@ void Soundtrack::update(bool sensorsOnly, bool refreshVolatileElements)
   {
     if (!initializeSdk())
     {
+      libraryStatePtr->set(toString(LibraryState::Error));
       return;
     }
   }
@@ -316,6 +336,10 @@ void Soundtrack::applyRestoredPlayState()
     return;
   }
 
+  if (wantsPlay)
+  {
+    startPendingCommand(PendingCommand::Play);
+  }
   restorePlayStatePending = false;
 }
 
@@ -380,6 +404,8 @@ void Soundtrack::syncSensorState()
       libraryRefreshNeeded = true;
       libraryFetchInProgress = false;
       libraryAccumulated = json::array();
+      libraryLoaded = false;
+      libraryFetchFailed = false;
     }
     else
     {
@@ -431,6 +457,7 @@ void Soundtrack::syncSensorState()
             {
               libraryFetchInProgress = false;
               libraryRefreshNeeded = true;
+              libraryFetchFailed = true;
             }
           }
           else
@@ -438,12 +465,15 @@ void Soundtrack::syncSensorState()
             libraryPtr->set(libraryAccumulated);
             libraryFetchInProgress = false;
             libraryRefreshNeeded = false;
+            libraryLoaded = true;
+            libraryFetchFailed = false;
           }
         }
         else
         {
           libraryFetchInProgress = false;
           libraryRefreshNeeded = true;
+          libraryFetchFailed = true;
         }
       }
       else if (libraryFetchInProgress && status == SPLAYER_ASYNC_ERROR)
@@ -456,6 +486,7 @@ void Soundtrack::syncSensorState()
         }
         libraryFetchInProgress = false;
         libraryRefreshNeeded = true;
+        libraryFetchFailed = true;
       }
 
       splayer_music_source_t *source = libraryApi->get_current_source(splayer);
@@ -474,11 +505,93 @@ void Soundtrack::syncSensorState()
 
   syncMetadata();
   syncTroubles();
+  updatePlaybackState(sdkPlaying);
+  updateLibraryState(authStatus);
 
   if (api->should_exit(splayer))
   {
     lastErrorPtr->set("Soundtrack requested process exit");
   }
+}
+
+void Soundtrack::startPendingCommand(PendingCommand command)
+{
+  pendingCommand = command;
+  pendingTrackKey = trackKey;
+  pendingAt = std::chrono::steady_clock::now();
+  loadingTimeout.restart();
+}
+
+// See the playbackState element
+void Soundtrack::updatePlaybackState(bool sdkPlaying)
+{
+  using Clock = std::chrono::steady_clock;
+  const auto now = Clock::now();
+  // the position moves every second while the audio comes through; a new track gets as long to start
+  const Clock::time_point lastProgress = std::max(trackPositionMovedAt, trackStartedAt);
+  const bool progressing = lastProgress != Clock::time_point{} && now - lastProgress < std::chrono::seconds(3);
+  const bool movedSincePending = trackPositionMovedAt != Clock::time_point{} && trackPositionMovedAt > pendingAt;
+  switch (pendingCommand)
+  {
+    case PendingCommand::Play:
+      if (sdkPlaying && movedSincePending)
+        pendingCommand = PendingCommand::None;
+      break;
+    case PendingCommand::Pause:
+      if (!sdkPlaying)
+        pendingCommand = PendingCommand::None;
+      break;
+    case PendingCommand::Track:
+      if (trackKey != pendingTrackKey && (!sdkPlaying || movedSincePending))
+        pendingCommand = PendingCommand::None;
+      break;
+    case PendingCommand::None:
+      break;
+  }
+
+  const bool sdkPaused = controlsApi->is_paused(splayer) != 0;
+  const PlaybackState actual = sdkPlaying ? (progressing ? PlaybackState::Playing : PlaybackState::Stopped)
+                               : sdkPaused ? PlaybackState::Paused
+                                           : PlaybackState::Stopped;
+  const bool loading = pendingCommand != PendingCommand::None || (sdkPlaying && !progressing);
+  bool timedOut = false;
+  const PlaybackState state = loadingTimeout.apply(loading ? PlaybackState::Loading : actual, actual, now, timedOut);
+  if (timedOut)
+  {
+    if (lastErrorPtr->get().empty())
+    {
+      lastErrorPtr->set(pendingCommand == PendingCommand::Pause ? "Soundtrack pause did not take effect within 15 s"
+                                                                : "Soundtrack playback did not start within 15 s");
+    }
+    pendingCommand = PendingCommand::None;
+  }
+  playbackStatePtr->set(toString(state));
+}
+
+// See the libraryState element. The first fetch after the SDK starts usually fails and the retry succeeds, so failing
+// fetches count as an error only once they have kept failing for a while.
+void Soundtrack::updateLibraryState(int authStatus)
+{
+  const auto now = std::chrono::steady_clock::now();
+  if (!libraryFetchFailed)
+  {
+    libraryFailingSince = {};
+  }
+  else if (libraryFailingSince == std::chrono::steady_clock::time_point{})
+  {
+    libraryFailingSince = now;
+  }
+  const bool failing = libraryFetchFailed && now - libraryFailingSince >= std::chrono::seconds(10);
+  LibraryState state = LibraryState::Loading;
+  if (authStatus == SPLAYER_AUTH_STATUS_PAIRED)
+  {
+    state = libraryLoaded ? LibraryState::Loaded : failing ? LibraryState::Error : LibraryState::Loading;
+  }
+  else if (authStatus != SPLAYER_AUTH_STATUS_UNKNOWN)
+  {
+    state = LibraryState::Unavailable;
+  }
+  libraryStatePtr->set(toString(state));
 }
 
 void Soundtrack::syncPairingResult()
@@ -489,15 +602,20 @@ void Soundtrack::syncPairingResult()
     return;
   }
 
+  // The SDK keeps returning the latest result, so it changes lastError only for a pairing requested here
   if (result->success)
   {
     if (result->device_id != nullptr)
     {
       deviceIdPtr->set(result->device_id);
     }
-    lastErrorPtr->set("");
+    if (pairingRequested)
+    {
+      lastErrorPtr->set("");
+      pairingRequested = false;
+    }
   }
-  else
+  else if (pairingRequested)
   {
     const char *msg = result->message == nullptr ? "Soundtrack pairing failed" : result->message;
     lastErrorPtr->set(msg);
@@ -636,6 +754,19 @@ void Soundtrack::syncMetadata()
   const int64_t positionSec = out["positionSec"].get<int64_t>();
   trackDurationPtr->set(static_cast<uint32_t>(durationMs > 0 ? durationMs / 1000 : 0));
   trackPositionPtr->set(static_cast<uint32_t>(positionSec > 0 ? positionSec : 0));
+  const string key = out["title"].get<string>() + '\n' + artistLine + '\n' + out["album"].get<string>() + '\n' + out["isrc"].get<string>();
+  if (key != trackKey)
+  {
+    trackKey = key;
+    trackPositionSec = positionSec;
+    trackStartedAt = std::chrono::steady_clock::now();
+    trackPositionMovedAt = {};
+  }
+  else if (positionSec != trackPositionSec)
+  {
+    trackPositionSec = positionSec;
+    trackPositionMovedAt = std::chrono::steady_clock::now();
+  }
   const string uri = out["albumArtUri"].get<string>();
   if (uri != albumArtUri)
   {
@@ -703,6 +834,10 @@ void Soundtrack::clearTrack()
   albumArtFile.clear();
   albumArtUri.clear();
   albumArtPending = false;
+  trackKey.clear();
+  trackPositionSec = -1;
+  trackStartedAt = {};
+  trackPositionMovedAt = {};
 }
 
 void Soundtrack::handleControls()
@@ -716,6 +851,10 @@ void Soundtrack::handleControls()
       if (rc != 0)
       {
         lastErrorPtr->set("Soundtrack pair initiation failed");
+      }
+      else
+      {
+        pairingRequested = true;
       }
     }
     pairPtr->set(false);
@@ -742,6 +881,10 @@ void Soundtrack::handleControls()
     else
     {
       restorePlayStatePending = false;
+      if (playModified)
+      {
+        startPendingCommand(wantsPlay ? PendingCommand::Play : PendingCommand::Pause);
+      }
     }
   }
 
@@ -750,6 +893,10 @@ void Soundtrack::handleControls()
     if (controlsApi->skip_tracks(splayer, 1) != 0)
     {
       lastErrorPtr->set("Soundtrack next failed");
+    }
+    else
+    {
+      startPendingCommand(PendingCommand::Track);
     }
     nextPtr->set(false);
   }
@@ -764,7 +911,7 @@ void Soundtrack::handleControls()
     }
   }
 
-  if (isModified({playFromSourceIdPtr, playFromSourceTypePtr, playFromNowPtr}, false))
+  if (isModified({playFromSourceIdPtr, playFromSourceTypePtr, playFromNowPtr}))
   {
     const string sourceId = playFromSourceIdPtr->get();
     if (!sourceId.empty())
@@ -807,6 +954,10 @@ void Soundtrack::handleControls()
       else
       {
         lastErrorPtr->set("");
+        if (playNow)
+        {
+          startPendingCommand(PendingCommand::Track);
+        }
       }
     }
     else

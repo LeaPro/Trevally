@@ -1,5 +1,6 @@
 #pragma once
 #include <object.h>
+#include "PlaybackState.h"
 #include <chrono>
 #include <cstdint>
 #include <future>
@@ -45,6 +46,10 @@ private:
   void requestUnpair();
   bool stepUnpair();
   void finishUnpair();
+  enum class PendingCommand { None, Play, Pause, Track };
+  void startPendingCommand(PendingCommand command);
+  void updatePlaybackState(bool sdkPlaying);
+  void updateLibraryState(int authStatus);
   const char *authStatusToString(int status) const;
   const char *sourceTypeToString(int type) const;
   int sourceTypeFromString(const std::string &type) const;
@@ -56,6 +61,8 @@ private:
   std::shared_ptr<StringSensor> authStatusPtr;
   std::shared_ptr<StringSensor> deviceIdPtr;
   std::shared_ptr<BoolSensor> isPlayingPtr;
+  std::shared_ptr<StringSensor> playbackStatePtr;
+  std::shared_ptr<StringSensor> libraryStatePtr;
   std::shared_ptr<BoolSensor> isPausedPtr;
   std::shared_ptr<BoolControl> enabledPtr;
   std::shared_ptr<UInt32Control> volumePtr;
@@ -108,6 +115,19 @@ private:
   bool libraryRefreshNeeded = true;
   bool libraryFetchInProgress = false;
   json libraryAccumulated = json::array();
+  bool libraryLoaded = false;      // the library has been fetched since pairing (libraryState loaded)
+  bool libraryFetchFailed = false; // the last library fetch failed and none has succeeded since
+  std::chrono::steady_clock::time_point libraryFailingSince{}; // first failure of those (libraryState error after 10 s)
+  bool pairingRequested = false;   // a pairing was started with pair and its result has not succeeded yet
+  // playbackState: a command waiting for the SDK, and whether the current track's position moves (the audio comes through)
+  PendingCommand pendingCommand = PendingCommand::None;
+  std::string pendingTrackKey;     // trackKey when the pending command was given
+  std::chrono::steady_clock::time_point pendingAt{};
+  std::string trackKey;            // identifies the current track (title, artists, album, ISRC)
+  int64_t trackPositionSec = -1;
+  std::chrono::steady_clock::time_point trackStartedAt{};       // when trackKey last changed
+  std::chrono::steady_clock::time_point trackPositionMovedAt{}; // when the position last changed within the current track; unset since it started
+  LoadingTimeout loadingTimeout;
   // An unpair needs the SDK running until it has completed (else the player may still be paired after a restart), and
   // the SDK ignores an unpair before it has loaded its pairing (auth status unknown). While disabled, the SDK is started
   // only for the unpair and shut down again afterwards.

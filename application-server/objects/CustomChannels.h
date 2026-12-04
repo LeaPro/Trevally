@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CustomChannelsClient.h"
+#include "PlaybackState.h"
 
 #include <object.h>
 #include <array>
@@ -86,6 +87,8 @@ private:
   void applyPlayNowResponse(const WorkerResponse &response);
 
   void runAutomation();
+  void updatePlaybackState();
+  void updateLibraryState();
   void unpair();
   void clearAccount();
   void requireReauth(const std::string &msg);
@@ -110,6 +113,8 @@ private:
   std::shared_ptr<StringSensor> trackAlbumArtPtr;
   std::shared_ptr<StringSensor> trackAlbumArtUrlPtr;
   std::shared_ptr<BoolSensor> isPlayingPtr;
+  std::shared_ptr<StringSensor> playbackStatePtr;
+  std::shared_ptr<StringSensor> libraryStatePtr;
   std::shared_ptr<BoolSensor> websiteReachablePtr;
   std::shared_ptr<BoolControl> enabledPtr;
 
@@ -155,6 +160,10 @@ private:
   bool lastWebsiteReachable = false;
   bool websiteReachabilityKnown = false;
   std::future<bool> websiteReachabilityProbe;
+  bool nextPending = false;          // next was requested and its stream has not been started (playbackState loading)
+  bool channelsLoaded = false;       // channels have been fetched since enable / sign-in (libraryState loaded)
+  bool channelsFetchFailed = false;  // the last channels fetch failed and none has succeeded since (libraryState error)
+  LoadingTimeout loadingTimeout;
 
   // Album art: the album art URL of the track is downloaded to a local file on a worker thread (LVGL loads files, not URLs)
   struct AlbumArtDownload
