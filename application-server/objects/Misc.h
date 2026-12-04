@@ -50,8 +50,10 @@ public:
   std::shared_ptr<BoolControl> fwUpdateInProgressPtr;
   std::shared_ptr<BoolControl> ledTestPtr;
   std::shared_ptr<BoolControl> setupModePtr;
+  std::shared_ptr<StringSensor> ipAddrPtr;
 
 private:
+  time_t lastIpAddrUpdate = 0;
   // PILOTFISH-QUAD-v128.syscfg: GPIO1_3_FACTORY_RESET -> RGMII2_RD0 (main_gpio1 pin 3)
   // active-low push button (reads 0 while held down); adjust if board wiring differs
   Gpio factoryResetButton{am62x_gpio_num("gpio1", 3)};

@@ -48,6 +48,7 @@
 #include <Appearance.h>
 #include <DeviceInfo.h>
 #include <Misc.h>
+#include <Network.h>
 #include <Themes.h>
 #include <Screens.h>
 #include <Tiles.h>
@@ -187,8 +188,8 @@ static void openBrightnessPage()
   nav_push(page);
 }
 
-// Network page: read-only rows from /network/ethernet. Anything the Network
-// object doesn't have shows "-".
+// Network page: read-only rows from /network/ethernet; the address is the live one (/misc/ipAddr), the subnet mask that
+// of the live address. Anything the Network object doesn't have shows "-".
 enum NetworkRow
 {
   NETWORK_ROW_IP,
@@ -205,6 +206,13 @@ static const char *const NETWORK_ROW_LABELS[NETWORK_ROW_COUNT] = {
   "IP Address", "Router", "DNS1", "DNS2", "Subnet Mask", "MAC Address", "Dante Address", "Dante MAC Address"};
 static const char *const ETHERNET = "/network/ethernet";
 static lv_obj_t *networkList;   // only while the Network page is open
+
+// The device's current IPv4 address (/misc/ipAddr); "" when it has none.
+static std::string liveIp()
+{
+  const std::string ip = tile_read_string("/misc", "ipAddr");
+  return ip == "-" || ip == "0.0.0.0" ? std::string() : ip;
+}
 
 // "192.168.1.50/24" -> "255.255.255.0"; "-" if there is no valid prefix length.
 static std::string subnetMaskFromCidr(const std::string &cidr)
@@ -228,17 +236,15 @@ static std::string networkRowValue(int row)
   {
   case NETWORK_ROW_IP:
   {
-    // 'ip' is in CIDR notation; the prefix length is shown as the subnet mask instead.
-    const std::string cidr = tile_read_string(ETHERNET, "ip");
-    const std::string ip = cidr.substr(0, cidr.find('/'));
-    if (ip == "-")
-      return ip;
+    const std::string ip = liveIp();
+    if (ip.empty())
+      return "-";
     return tile_read_bool(ETHERNET, "dhcp") ? ip + " (DHCP)" : ip;
   }
   case NETWORK_ROW_ROUTER:      return tile_read_string(ETHERNET, "gateway");
   case NETWORK_ROW_DNS1:        return tile_read_string(ETHERNET, "dns1");
   case NETWORK_ROW_DNS2:        return tile_read_string(ETHERNET, "dns2");
-  case NETWORK_ROW_SUBNET_MASK: return subnetMaskFromCidr(tile_read_string(ETHERNET, "ip"));
+  case NETWORK_ROW_SUBNET_MASK: return subnetMaskFromCidr(Ethernet::liveCidr());
   case NETWORK_ROW_MAC:         return tile_read_string(ETHERNET, "mac");
   default:                      return "-";   // Dante address / MAC: not in the Network object
   }
@@ -512,9 +518,8 @@ static void openAdvancedPage()
   const header_slot_t empty = {false, UI_ICON_SETTINGS,   nullptr,     nullptr};
   header_create(page.screen, back, "Advanced", empty);
 
-  const std::string cidr = tile_read_string(ETHERNET, "ip");
-  const std::string ip = cidr.substr(0, cidr.find('/'));
-  const bool connected = !ip.empty() && ip != "-";
+  const std::string ip = liveIp();
+  const bool connected = !ip.empty();
 
   lv_obj_t *content = lv_obj_create(page.screen);
   lv_obj_remove_style_all(content);
@@ -784,7 +789,7 @@ static void buildSetup()
 static void updateSetupScreen()
 {
   if (setupContent)
-    setup_page_set_ip(setupContent, tile_read_string(ETHERNET, "ip").c_str());
+    setup_page_set_ip(setupContent, liveIp().c_str());
 }
 
 // Follows /misc/setupMode: goes to the setup destination when it is set, back home when cleared.

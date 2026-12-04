@@ -132,7 +132,6 @@ Ethernet::Ethernet(string path, Object *parent) : LeafObject(path, parent)
 }
 */
 
-#ifdef __ARM_ARCH
 // current IPv4 address of an interface in CIDR notation, e.g. "192.168.1.50/24" ("" if none)
 static string getInterfaceIp(const char *interface)
 {
@@ -156,7 +155,11 @@ static string getInterfaceIp(const char *interface)
   freeifaddrs(interfaces);
   return result;
 }
-#endif
+
+string Ethernet::liveCidr()
+{
+  return getInterfaceIp("eth0");
+}
 
 static void setCertSensor(const std::shared_ptr<StringSensor> &sensor, const string &file)
 {
@@ -184,14 +187,6 @@ void Ethernet::update(bool sensorsOnly, bool refreshVolatileElements)
     string mac = "00:ca:fe:ba:be:01";
     #endif
     macPtr->set(mac);
-    #ifdef __ARM_ARCH
-    // when DHCP is on, 'ip' mirrors the live address; when off, it is the user's static setting
-    if (dhcpPtr->get())
-    {
-      ipPtr->set(getInterfaceIp("eth0"));
-      ipPtr->isModified(); // clear modified flag so this doesn't trigger doit()
-    }
-    #endif
     auto now = time(NULL);
     // limit the update rate for all sensors that follow
     static time_t lastSensorUpdateTime;

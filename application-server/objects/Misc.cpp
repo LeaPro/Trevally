@@ -25,6 +25,9 @@ Misc::Misc(string path, Object *parent) : LeafObject(path, parent)
   name = "fwUpdateInProgress"; elements[name] = fwUpdateInProgressPtr = std::make_shared<BoolControl>(path + "/" + name, this, false/*default*/, true/*persistent*/);
   name = "ledTest"; elements[name] = ledTestPtr = std::make_shared<BoolControl>(path + "/" + name, this, false/*default*/, false/*persistent*/);
   name = "setupMode"; elements[name] = setupModePtr = std::make_shared<BoolControl>(path + "/" + name, this, true/*default*/, true/*persistent*/);
+  // IPv4 address the device currently has (eth0), "0.0.0.0" when none; refreshed every 2 s. Same as DwarfLanternShark's
+  // /misc/ipAddr. /network/ethernet/ip is the static address setting instead.
+  name = "ipAddr"; elements[name] = ipAddrPtr = std::make_shared<StringSensor>(path + "/" + name, this, "0.0.0.0"/*default*/, 20/*maxLength*/, true/*publishAsControlFlag*/);
   class SubscriptionPeriodControl final : public FloatControl
   {
   public:
@@ -193,6 +196,13 @@ void Misc::update(bool sensorsOnly, bool refreshVolatileElements)
 {
   if (sensorsOnly)
   {
+    const time_t nowSeconds = time(NULL);
+    if (nowSeconds - lastIpAddrUpdate >= 2)
+    {
+      lastIpAddrUpdate = nowSeconds;
+      const string cidr = Ethernet::liveCidr();
+      ipAddrPtr->set(cidr.empty() ? "0.0.0.0" : cidr.substr(0, cidr.find('/')));
+    }
     // poll the factory reset button; require it to be held down continuously
     // for more than 10 seconds before triggering (and to have started out
     // released, to avoid triggering immediately on boot if stuck pressed)

@@ -7,6 +7,9 @@ public:
   Ethernet(std::string path, Object *parent);
   void initialize() override { LeafObject::initialize(); }
   void update(bool sensorsOnly = false, bool refreshVolatileElements = false) override;
+  // eth0's current IPv4 address in CIDR notation, e.g. "192.168.1.50/24"; "" when it has none (also published, without
+  // the prefix length, as /misc/ipAddr). The 'ip' element is the static address setting, used while dhcp is false.
+  static std::string liveCidr();
 
   std::shared_ptr<BoolControl>   dhcpPtr;
   std::shared_ptr<StringControl> ipPtr;
