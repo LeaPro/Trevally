@@ -74,8 +74,11 @@ static void alsa_flush(struct splayer_audio_api* ctx) {
   struct alsa_audio_impl* this = (struct alsa_audio_impl*)ctx;
   int r;
   printf("alsa_audio_impl::audio_flush\n");
+  if (!this->pcm_handle) {
+    return; // nothing played yet: no device opened, no buffers
+  }
   // snd_pcm_drop() stops playing and clears all buffers in ALSA
-  if (this->pcm_handle && (r = snd_pcm_drop(this->pcm_handle)) < 0) {
+  if ((r = snd_pcm_drop(this->pcm_handle)) < 0) {
     printf("snd_pcm_drop failed: %d %s\n", r, snd_strerror(r));
   }
   // After calling drop, the PCM state will be set to SETUP and needs to be prepared again
@@ -91,7 +94,7 @@ static void alsa_init(struct splayer_audio_api* ctx, const int output_sample_cha
 
   this->inited = 1;
   // Match the simple control name exposed by amixer on target.
-  sprintf(this->volume_master_name, "NetAudio Playback Volume");
+  sprintf(this->volume_master_name, "NetAudio");
   this->volume_pcm_name[0] = '\0';
 
   // IMPORTANT: The device name dictates which card ALSA should use and the configuration as which alsa-lib will open
@@ -106,8 +109,9 @@ static void alsa_init(struct splayer_audio_api* ctx, const int output_sample_cha
   this->sample_channels = output_sample_channels;
   this->sample_rate = output_sample_rate;
 
-  alsa_open(this);
   alsa_mixer_open(this);
+  // net_audio takes one client at a time (Custom Channels plays through it too), so the device is only opened by
+  // alsa_audio_data() when there is audio to play: a player that only starts up (e.g. to check its pairing) leaves it free.
 }
 
 static void alsa_mixer_open(struct alsa_audio_impl* this) {
