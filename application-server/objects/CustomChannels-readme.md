@@ -8,7 +8,7 @@
 
 ```sh
 export CUSTOMCHANNELS_DEVELOPER_KEY="<your-developer-key>"
-export CUSTOMCHANNELS_PLAYER_CMD='ffmpeg -nostdin -loglevel warning -i "%URL%" -f wav - 2>/tmp/customchannels-ffmpeg.log | aplay -D net_audio 2>/tmp/customchannels-aplay.log'
+export CUSTOMCHANNELS_PLAYER_CMD='ffmpeg -nostdin -loglevel warning -rw_timeout 15000000 -i "%URL%" -f wav - 2>/tmp/customchannels-ffmpeg.log | aplay -D net_audio 2>/tmp/customchannels-aplay.log'
 ./application-server
 4. OR just use the defaults coded in CustomChannels.cpp
 ```

@@ -117,9 +117,11 @@ public:
   {
     stop();
 
+    // -rw_timeout: a stalled stream ends ffmpeg after 15 s (and with it the player, so automation moves on), instead of
+    // leaving it waiting for data forever
     const string baseCmd = getenvOrDefault(
       "CUSTOMCHANNELS_PLAYER_CMD",
-      "ffmpeg -nostdin -loglevel warning -i \"%URL%\" -f wav - 2>/tmp/customchannels-ffmpeg.log | aplay -D net_audio 2>/tmp/customchannels-aplay.log");
+      "ffmpeg -nostdin -loglevel warning -rw_timeout 15000000 -i \"%URL%\" -f wav - 2>/tmp/customchannels-ffmpeg.log | aplay -D net_audio 2>/tmp/customchannels-aplay.log");
 
     string cmd = baseCmd;
     const size_t tokenPos = cmd.find("%URL%");
@@ -147,44 +149,30 @@ public:
     return true;
   }
 
+  // Ends the player: SIGTERM to its process group, then SIGKILL to whatever is left after 1.5 s. Done only when the whole
+  // group is gone, not just the shell: a player blocked on a stalled stream ignores SIGTERM (ffmpeg waiting on the
+  // network, aplay waiting on ffmpeg) while the shell exits, and it would keep net_audio, which takes one client at a
+  // time, so every following track failed with "Device or resource busy".
   bool stop()
   {
     if (pid <= 0) {
       return true;
     }
-
-    int status = 0;
-
-    // Already exited or not a direct child anymore.
-    pid_t rc = waitpid(pid, &status, WNOHANG);
-    if (rc == pid || (rc < 0 && errno == ECHILD)) {
+    const pid_t group = pid;
+    if (!groupAlive(group)) {
       pid = -1;
       return true;
     }
 
     signalPlayback(SIGTERM);
-
-    for (int i = 0; i < 30; ++i) {
-      rc = waitpid(pid, &status, WNOHANG);
-      if (rc == pid || (rc < 0 && errno == ECHILD)) {
-        pid = -1;
-        return true;
+    if (!waitForGroup(group, 30)) {
+      signalPlayback(SIGKILL);
+      if (!waitForGroup(group, 20)) {
+        return false;
       }
-      usleep(50 * 1000);
     }
-
-    signalPlayback(SIGKILL);
-
-    for (int i = 0; i < 20; ++i) {
-      rc = waitpid(pid, &status, WNOHANG);
-      if (rc == pid || (rc < 0 && errno == ECHILD)) {
-        pid = -1;
-        return true;
-      }
-      usleep(50 * 1000);
-    }
-
-    return false;
+    pid = -1;
+    return true;
   }
 
   bool isRunning()
@@ -195,14 +183,16 @@ public:
 
     int status = 0;
     const pid_t rc = waitpid(pid, &status, WNOHANG);
-    if (rc == 0) {
+    if (rc == 0 || (rc < 0 && errno != ECHILD)) {
       return true;
     }
 
-    if (rc < 0 && errno != ECHILD) {
-      return true;
+    // The shell ended, so the pipeline has, unless part of it hangs (see stop()): end that too
+    const pid_t group = pid;
+    if (groupAlive(group)) {
+      (void)kill(-group, SIGKILL);
+      (void)waitForGroup(group, 10);
     }
-
     pid = -1;
     return false;
   }
@@ -242,6 +232,27 @@ public:
   }
 
 private:
+  // Any process of the player's group still exists. Reaps the shell once it has exited (the other members are reparented
+  // to init when the shell is gone, which reaps them).
+  static bool groupAlive(pid_t group)
+  {
+    int status = 0;
+    (void)waitpid(group, &status, WNOHANG);
+    return kill(-group, 0) == 0 || errno != ESRCH;
+  }
+
+  // Polls every 50 ms, up to polls times, until the group is gone; true when it is
+  static bool waitForGroup(pid_t group, int polls)
+  {
+    for (int i = 0; i < polls; ++i) {
+      if (!groupAlive(group)) {
+        return true;
+      }
+      usleep(50 * 1000);
+    }
+    return !groupAlive(group);
+  }
+
   // process group of a process, -1 when unknown. /proc/<pid>/stat: "pid (comm) state ppid pgrp ..."; comm may hold spaces
   static pid_t processGroup(pid_t p)
   {
