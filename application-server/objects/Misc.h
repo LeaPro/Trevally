@@ -1,6 +1,7 @@
 #pragma once
 #include <object.h>
 #include <boost/asio.hpp>
+#include <future>
 #include "gpio.h"
 
 class Misc final : public LeafObject
@@ -51,9 +52,14 @@ public:
   std::shared_ptr<BoolControl> ledTestPtr;
   std::shared_ptr<BoolControl> setupModePtr;
   std::shared_ptr<StringSensor> ipAddrPtr;
+  std::shared_ptr<BoolSensor> internetAccessPtr;
 
 private:
   time_t lastIpAddrUpdate = 0;
+  void updateInternetAccess(time_t now);
+  std::future<bool> internetProbe;  // a check running in the background (DNS lookups can block)
+  time_t internetProbeStartedAt = 0;
+  int internetProbeFailures = 0;    // failed checks in a row
   // PILOTFISH-QUAD-v128.syscfg: GPIO1_3_FACTORY_RESET -> RGMII2_RD0 (main_gpio1 pin 3)
   // active-low push button (reads 0 while held down); adjust if board wiring differs
   Gpio factoryResetButton{am62x_gpio_num("gpio1", 3)};

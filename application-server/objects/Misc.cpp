@@ -1,5 +1,6 @@
 #include "objects.h"
 #include "led_controller.h"
+#include <Common.h>
 #include <boost/filesystem.hpp>
 #include <cfloat>
 
@@ -28,6 +29,10 @@ Misc::Misc(string path, Object *parent) : LeafObject(path, parent)
   // IPv4 address the device currently has (eth0), "0.0.0.0" when none; refreshed every 2 s. Same as DwarfLanternShark's
   // /misc/ipAddr. /network/ethernet/ip is the static address setting instead.
   name = "ipAddr"; elements[name] = ipAddrPtr = std::make_shared<StringSensor>(path + "/" + name, this, "0.0.0.0"/*default*/, 20/*maxLength*/, true/*publishAsControlFlag*/);
+  // true while the internet can be reached: Google's or Cloudflare's connectivity-check server accepts a connection
+  // (which needs DNS too), checked every 10 s. false right away without an IP address, otherwise after 2 failed checks
+  // in a row or a check that takes 15 s; true again on the first success.
+  name = "internetAccess"; elements[name] = internetAccessPtr = std::make_shared<BoolSensor>(path + "/" + name, this, false/*default*/, true/*publishAsControlFlag*/);
   class SubscriptionPeriodControl final : public FloatControl
   {
   public:
@@ -192,6 +197,45 @@ string firCoeffsToString(valarray<float> coeffs)
   }
   return s;
 }
+// See the internetAccess element
+void Misc::updateInternetAccess(time_t now)
+{
+  if (ipAddrPtr->get() == "0.0.0.0")
+  {
+    internetAccessPtr->set(false);
+    internetProbeFailures = 0;
+    return; // a check still running is collected once there is an address again
+  }
+
+  if (internetProbe.valid())
+  {
+    if (internetProbe.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+    {
+      if (now - internetProbeStartedAt >= 15)
+        internetAccessPtr->set(false); // e.g. DNS not answering
+      return;
+    }
+    if (internetProbe.get())
+    {
+      internetProbeFailures = 0;
+      internetAccessPtr->set(true);
+    }
+    else if (++internetProbeFailures >= 2)
+    {
+      internetAccessPtr->set(false);
+    }
+  }
+
+  if (now - internetProbeStartedAt >= 10)
+  {
+    internetProbeStartedAt = now;
+    internetProbe = std::async(std::launch::async, []() {
+      return isWebsiteReachable("https://connectivitycheck.gstatic.com", 2000) ||
+             isWebsiteReachable("https://one.one.one.one", 2000);
+    });
+  }
+}
+
 void Misc::update(bool sensorsOnly, bool refreshVolatileElements)
 {
   if (sensorsOnly)
@@ -203,6 +247,7 @@ void Misc::update(bool sensorsOnly, bool refreshVolatileElements)
       const string cidr = Ethernet::liveCidr();
       ipAddrPtr->set(cidr.empty() ? "0.0.0.0" : cidr.substr(0, cidr.find('/')));
     }
+    updateInternetAccess(nowSeconds);
     // poll the factory reset button; require it to be held down continuously
     // for more than 10 seconds before triggering (and to have started out
     // released, to avoid triggering immediately on boot if stuck pressed)
