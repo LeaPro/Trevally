@@ -33,7 +33,7 @@ public:
   void update(bool sensorsOnly = false, bool refreshVolatileElements = false) override;
 
 private:
-  bool initializeSdk();
+  bool initializeSdk(bool initiallyPaused = false); // initiallyPaused: for a session that must not play (unpair, status check)
   void shutdownSdk();
   void applyRestoredPlayState();
   void syncSensorState();
@@ -46,6 +46,7 @@ private:
   void requestUnpair();
   bool stepUnpair();
   void finishUnpair();
+  bool stepStatusCheck(std::chrono::steady_clock::time_point now);
   enum class PendingCommand { None, Play, Pause, Track };
   void startPendingCommand(PendingCommand command);
   void updatePlaybackState(bool sdkPlaying);
@@ -134,6 +135,11 @@ private:
   enum class UnpairState { Idle, WaitingForAuthStatus, Unpairing };
   UnpairState unpairState = UnpairState::Idle;
   std::chrono::steady_clock::time_point unpairDeadline{};
+  // While disabled, paired / authStatus are refreshed by starting the SDK (paused) at nextStatusCheck: at startup, then
+  // every STATUS_CHECK_INTERVAL. The SDK only runs while enabled, so they would otherwise read false / unknown after a reboot.
+  bool statusCheckRunning = false;
+  std::chrono::steady_clock::time_point statusCheckDeadline{};
+  std::chrono::steady_clock::time_point nextStatusCheck{};
 };
 #else
 class Soundtrack final : public LeafObject

@@ -35,6 +35,11 @@
 2. Set `enable=true` to reinitialize the SDK.
 3. If `play=true` when Soundtrack is re-enabled, playback should resume after the SDK is ready.
 4. If `play=false` when Soundtrack is re-enabled, it should stay idle.
+5. While `enable=false`, `paired` and `authStatus` still reflect the pairing: the SDK is started briefly at startup and
+   every hour (paused, without opening the audio output, so other sources are not disturbed) to read them, and shut
+   down again; `sdkReady` is briefly true then. `authStatus=unknown` only until the first check has an answer (it
+   gives up after 30 s, e.g. without network). Disabling starts the hour anew.
+6. The SDK opens the `net_audio` output only when it has audio to play: `net_audio` takes one client at a time.
 
 ## 4. Pairing
 1. Set `pairCode` obtained from https://app.soundtrack.io/accounts/QWNjb3VudCwsMWI4ZmoxNHJ5bTgv/zones

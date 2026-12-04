@@ -27,9 +27,12 @@ Soundtrack::Soundtrack(string path, Object *parent)
   name = "sdkReady"; elements[name] = sdkReadyPtr = std::make_shared<BoolSensor>(path + "/" + name, this, false);
   name = "websiteReachable"; elements[name] = websiteReachablePtr = std::make_shared<BoolSensor>(path + "/" + name, this, false);
 
+  // paired / authStatus: while enabled, from the SDK. While disabled (the SDK runs only while enabled) they are refreshed
+  // at startup and every hour by starting the SDK briefly, paused and without the audio output; authStatus is unknown
+  // until the first check has an answer (it gives up after 30 s).
   name = "paired"; elements[name] = pairedPtr = std::make_shared<BoolSensor>(path + "/" + name, this, false);
-  // Persisted: the last pairing the SDK reported, so the UI can tell a paired but disabled Soundtrack (the SDK, and with
-  // it the auth status, only runs while enabled). Only a definite auth status changes it, see syncSensorState().
+  // Persisted: the last pairing the SDK reported. Only a definite auth status changes it, see syncSensorState() and
+  // stepStatusCheck().
   name = "lastPaired"; elements[name] = lastPairedPtr = std::make_shared<BoolControl>(path + "/" + name, this, false);
   name = "authStatus"; elements[name] = authStatusPtr = std::make_shared<StringSensor>(path + "/" + name, this, "unknown");
   name = "deviceId"; elements[name] = deviceIdPtr = std::make_shared<StringSensor>(path + "/" + name, this, "", 256);
@@ -80,6 +83,10 @@ void Soundtrack::initialize()
   LeafObject::initialize();
   wasEnabled = enabledPtr->get();
   restorePlayStatePending = wasEnabled && playPtr->get();
+  if (!wasEnabled)
+  {
+    nextStatusCheck = std::chrono::steady_clock::now(); // read paired / authStatus right away
+  }
 }
 
 extern "C" {
@@ -89,10 +96,14 @@ extern "C" {
 #include "splayerapi/splayer_controls_api-3.h"
 #include "splayerapi/splayer_library_api-1.h"
 #include "splayerapi/splayer_metadata_api-4.h"
+#include "splayerapi/splayer_options_api-1.h"
 #include "splayerapi/splayer_troubles_api-2.h"
 }
 
 namespace {
+constexpr std::chrono::hours STATUS_CHECK_INTERVAL{1};
+constexpr std::chrono::seconds STATUS_CHECK_TIMEOUT{30};
+
 bool isNetAudioPlaybackVolumeReady()
 {
   return std::system("amixer -D net_audio cget name='NetAudio Playback Volume' >/dev/null 2>&1") == 0;
@@ -109,7 +120,7 @@ const char *chooseCacheDir()
 
 }
 
-bool Soundtrack::initializeSdk()
+bool Soundtrack::initializeSdk(bool initiallyPaused)
 {
   if (sdkInitialized)
   {
@@ -152,7 +163,19 @@ bool Soundtrack::initializeSdk()
   config.app_version = "1.0";
   config.disable_audio_caching = false;
 
-  const int rc = api->create(config, &splayer);
+  int rc = -1;
+  const splayer_options_api *optionsApi = initiallyPaused ? api->get_options_api() : nullptr;
+  splayer_options_t *options = optionsApi != nullptr ? optionsApi->create() : nullptr;
+  if (options != nullptr)
+  {
+    optionsApi->set_initially_paused(options, true);
+    rc = api->create_with_options(config, &splayer, options);
+    optionsApi->free(options);
+  }
+  else
+  {
+    rc = api->create(config, &splayer);
+  }
   if (rc != 0 || splayer == nullptr)
   {
     sdkReadyPtr->set(false);
@@ -214,15 +237,22 @@ void Soundtrack::update(bool sensorsOnly, bool refreshVolatileElements)
 
   if (!nowEnabled)
   {
+    const auto now = std::chrono::steady_clock::now();
+    if (wasEnabled)
+    {
+      nextStatusCheck = now + STATUS_CHECK_INTERVAL; // paired / authStatus are current as of now
+    }
     websiteReachablePtr->set(false);
     if (unpairPtr->isModified() && unpairPtr->get())
     {
       requestUnpair();
       unpairPtr->set(false);
     }
-    if (stepUnpair())
+    const bool unpairing = stepUnpair();
+    const bool checking = stepStatusCheck(now);
+    if (unpairing || checking)
     {
-      // the SDK runs only for the unpair: keep it from playing
+      // the SDK runs only for the unpair / status check (started paused): keep it from playing
       if (controlsApi->is_playing(splayer) != 0)
       {
         controlsApi->pause(splayer);
@@ -272,6 +302,8 @@ void Soundtrack::update(bool sensorsOnly, bool refreshVolatileElements)
   if (!wasEnabled && nowEnabled)
   {
     restorePlayStatePending = playPtr->get();
+    statusCheckRunning = false; // the SDK reports the status itself while enabled
+    nextStatusCheck = {};
     if (!initializeSdk())
     {
       libraryStatePtr->set(toString(LibraryState::Error));
@@ -643,7 +675,7 @@ bool Soundtrack::stepUnpair()
 
   if (!sdkInitialized || splayer == nullptr)
   {
-    if (!initializeSdk())
+    if (!initializeSdk(true))
     {
       unpairState = UnpairState::Idle;
       lastErrorPtr->set("Soundtrack unpair failed: SDK could not be started");
@@ -683,6 +715,55 @@ void Soundtrack::finishUnpair()
   libraryPtr->set(json::array());
   currentSourcePtr->set(json::object());
   lastErrorPtr->set("");
+}
+
+// While disabled: at nextStatusCheck, starts the SDK (paused) until it reports the auth status, publishes paired /
+// authStatus / lastPaired, and schedules the next check. Returns true while the check still needs the SDK.
+bool Soundtrack::stepStatusCheck(std::chrono::steady_clock::time_point now)
+{
+  if (!statusCheckRunning)
+  {
+    if (nextStatusCheck == std::chrono::steady_clock::time_point{} || now < nextStatusCheck)
+    {
+      return false;
+    }
+    statusCheckRunning = true;
+    statusCheckDeadline = now + STATUS_CHECK_TIMEOUT;
+  }
+
+  if (!sdkInitialized || splayer == nullptr)
+  {
+    if (!initializeSdk(true))
+    {
+      statusCheckRunning = false;
+      nextStatusCheck = now + STATUS_CHECK_INTERVAL;
+      return false;
+    }
+  }
+
+  const int status = static_cast<int>(authApi->get_auth_status(splayer));
+  if (status == SPLAYER_AUTH_STATUS_UNKNOWN && now < statusCheckDeadline)
+  {
+    return true;
+  }
+  // after the timeout the status stays as it was (unknown when never known)
+  if (status != SPLAYER_AUTH_STATUS_UNKNOWN)
+  {
+    authStatusPtr->set(authStatusToString(status));
+    pairedPtr->set(status == SPLAYER_AUTH_STATUS_PAIRED);
+    if (status == SPLAYER_AUTH_STATUS_PAIRED)
+    {
+      lastPairedPtr->set(true);
+    }
+    else if (status == SPLAYER_AUTH_STATUS_NOT_PAIRED)
+    {
+      lastPairedPtr->set(false);
+      soundzonePtr->set(json::object());
+    }
+  }
+  statusCheckRunning = false;
+  nextStatusCheck = now + STATUS_CHECK_INTERVAL;
+  return false;
 }
 
 void Soundtrack::syncTroubles()
@@ -960,10 +1041,7 @@ void Soundtrack::handleControls()
         }
       }
     }
-    else
-    {
-      lastErrorPtr->set("Soundtrack set_play_from skipped: playFromSourceId is empty");
-    }
+    // an empty playFromSourceId selects nothing (it is also what the elements' initial modified flag reports)
   }
 }
 
