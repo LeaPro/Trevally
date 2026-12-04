@@ -1,4 +1,5 @@
 #include "Bluetooth.h"
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -10,12 +11,17 @@
 static constexpr std::chrono::seconds PAIRABLE_RETRY_INTERVAL{1};    // minimum time between attempts to change the adapter's pairable state
 static constexpr std::chrono::seconds SCAN_START_GRACE{3};           // how long BlueZ gets to report that a requested scan runs
 static constexpr std::chrono::seconds STATUS_HOLD{2};                // grace period after a play/pause command before mirroring the phone's state again
+static constexpr std::chrono::seconds TRACK_COMMAND_TIMEOUT{3};      // longest playbackState loading after next / previous
 static constexpr std::chrono::seconds RESET_TIMEOUT{5};              // how long a reset waits for BlueZ to remove the paired devices
 static constexpr std::chrono::seconds SERVICE_TIMEOUT{10};           // how long a start/stop of the bluetooth service gets before serviceRunning follows reality again
 static constexpr std::chrono::milliseconds PAIRING_CODE_POLL_INTERVAL{250};
 static const char *const PAIRING_CODE_FILE = "/run/trevally-bt-passkey"; // written by trevally-bt-agent during numeric comparison
 static constexpr size_t MAC_LENGTH = 17;                             // length of "AA:BB:CC:DD:EE:FF"
 static constexpr std::chrono::seconds PAIRING_WINDOW{60};            // how long the adapter stays pairable for a requestConnect that has to pair
+static constexpr std::chrono::seconds EVICTION_WAIT{10};             // how long a requested device removal gets before it counts as failed
+// "MAC sequence" lines, see connectionOrder_. In BlueZ's bond store (bind-mounted from the data partition by
+// trevally-bluetooth-persist), so it is kept and lost together with the pairings; BlueZ ignores files at its top level.
+static const char *const CONNECTION_ORDER_FILE = "/var/lib/bluetooth/trevally-connection-order";
 
 static const char *const BLUEZ = "org.bluez";
 static const char *const BLUEALSA = "org.bluealsa";
@@ -89,20 +95,10 @@ static void logError(const char *what, const GError *error)
   fprintf(stderr, "[bluez] %s failed: %s\n", what, error != nullptr ? error->message : "unknown error");
 }
 
-// "Name (MAC), Name (MAC), ..." of the devices for which keep() is true
-template <typename Predicate>
-std::string Bluetooth::formatDevices(const std::vector<Device> &devices, Predicate keep)
+// {"name": ..., "mac": ...}: the form of connectedDevice and of each entry of pairedDevices / discoveredDevices
+json Bluetooth::deviceJson(const std::string &name, const std::string &mac)
 {
-  std::string result;
-  for (const auto &d : devices)
-  {
-    if (!keep(d))
-      continue;
-    if (!result.empty())
-      result += ", ";
-    result += formatDevice(d.name, d.mac);
-  }
-  return result;
+  return json{{"name", name}, {"mac", mac}};
 }
 
 // True for "AA:BB:CC:DD:EE:FF"
@@ -113,29 +109,6 @@ bool Bluetooth::isValidMac(const std::string &mac)
   for (size_t i = 0; i < mac.size(); i++)
     if (i % 3 == 2 ? mac[i] != ':' : !std::isxdigit(static_cast<unsigned char>(mac[i])))
       return false;
-  return true;
-}
-
-std::string Bluetooth::formatDevice(const std::string &name, const std::string &mac)
-{
-  return name + " (" + mac + ")";
-}
-
-bool Bluetooth::parseDevice(const std::string &device, std::string &name, std::string &mac)
-{
-  // the MAC is always the last MAC_LENGTH characters, wrapped in " (" and ")"
-  if (device.size() < MAC_LENGTH + 2 || device.back() != ')')
-    return false;
-  const size_t open = device.size() - MAC_LENGTH - 2;
-  if (device[open] != '(')
-    return false;
-  const std::string candidate = device.substr(open + 1, MAC_LENGTH);
-  if (!isValidMac(candidate))
-    return false;
-  mac = candidate;
-  name = device.substr(0, open);
-  if (!name.empty() && name.back() == ' ')
-    name.pop_back();
   return true;
 }
 
@@ -171,11 +144,13 @@ Bluetooth::Bluetooth(std::string path, Object *parent) : LeafObject(path, parent
   // phone's own level alone; like soundtrack/mute and customChannels/mute. Kept on the stream while true (also for a phone
   // that connects meanwhile); reset to false while enable is false.
   name = "mute"; elements[name] = mutePtr = std::make_shared<BoolControl>(path + "/" + name, this, false/*default*/);
-  name = "pairedDevices"; elements[name] = pairedDevicesPtr = std::make_shared<StringSensor>(path + "/" + name, this, ""/*default*/, 1024/*maxLength*/);
-  // Devices found by the last scan, "Name (MAC), ..."; refreshed while scan is on
-  name = "discoveredDevices"; elements[name] = discoveredDevicesPtr = std::make_shared<StringSensor>(path + "/" + name, this, ""/*default*/, 1024/*maxLength*/);
-  // Device whose audio stream is connected, "Name (MAC)" (empty when none)
-  name = "connectedDevice"; elements[name] = connectedDevicePtr = std::make_shared<StringSensor>(path + "/" + name, this, ""/*default*/, 160/*maxLength*/);
+  // Paired devices, [{"name": ..., "mac": ...}, ...], most recently connected first. At most MAX_PAIRED_DEVICES (50):
+  // pairing another forgets the paired device that connected least recently (never the connected one).
+  name = "pairedDevices"; elements[name] = pairedDevicesPtr = std::make_shared<JsonSensor>(path + "/" + name, this, json::array());
+  // Devices found by the last scan, [{"name": ..., "mac": ...}, ...]; refreshed while scan is on
+  name = "discoveredDevices"; elements[name] = discoveredDevicesPtr = std::make_shared<JsonSensor>(path + "/" + name, this, json::array());
+  // Device whose audio stream is connected, {"name": ..., "mac": ...}; {} when none
+  name = "connectedDevice"; elements[name] = connectedDevicePtr = std::make_shared<JsonSensor>(path + "/" + name, this, json::object());
   // Numeric-comparison code (digits) of the pairing in progress that the other device shows too; empty when there is none
   name = "pairingCode"; elements[name] = pairingCodePtr = std::make_shared<StringSensor>(path + "/" + name, this, ""/*default*/, 16/*maxLength*/);
   // Metadata of the track the connected phone is playing (AVRCP); empty when nothing is connected or the phone sends none
@@ -196,6 +171,10 @@ Bluetooth::Bluetooth(std::string path, Object *parent) : LeafObject(path, parent
   // isPlaying: what the connected phone is doing (true while playing; false when paused/stopped/not connected), whoever caused it.
   // play: the request. Writing it plays/pauses the phone; it follows the phone when the phone changes state, so it is never stale.
   name = "isPlaying"; elements[name] = isPlayingPtr = std::make_shared<BoolSensor>(path + "/" + name, this, false/*default*/);
+  // playbackState: "playing" / "paused" / "stopped" as the phone reports it, or "loading" from a play, pause, next or previous
+  // command until the phone has applied it (a new track, or a restarted one, for next / previous), for at most 15 s (3 s for
+  // next / previous, which a phone may ignore). "stopped" while not enabled or nothing is connected.
+  name = "playbackState"; elements[name] = playbackStatePtr = std::make_shared<StringSensor>(path + "/" + name, this, "stopped"/*default*/, 16/*maxLength*/);
   name = "play"; elements[name] = playPtr = std::make_shared<BoolControl>(path + "/" + name, this, false/*default*/, false/*persist*/);
   // true: skip to the next / previous track on the phone; resets to false right away
   name = "next"; elements[name] = nextPtr = std::make_shared<BoolControl>(path + "/" + name, this, false/*default*/, false/*persist*/);
@@ -207,6 +186,7 @@ Bluetooth::Bluetooth(std::string path, Object *parent) : LeafObject(path, parent
 
   context_ = g_main_context_new();
   loop_ = g_main_loop_new(context_, FALSE);
+  loadConnectionOrder();
   thread_ = std::thread(&Bluetooth::busMain, this);
 }
 
@@ -245,7 +225,7 @@ void Bluetooth::handleScan(std::chrono::steady_clock::time_point now)
     {
       // drop BlueZ's cached unpaired devices so the scan only reports devices that are in range now
       removeUnpairedDevices();
-      discoveredDevicesPtr->set("");
+      discoveredDevicesPtr->set(json::array());
       startDiscovery();
       scanning = true;
       discoveryConfirmed = false;
@@ -386,19 +366,136 @@ void Bluetooth::syncService(std::chrono::steady_clock::time_point now)
   }
 }
 
+// Keeps the connection order up to date with the paired devices and enforces the paired limit. Runs before
+// updateConnectedDevice(), so a device paired in the same update ranks below the connection made then.
+void Bluetooth::trackPairedDevices(std::chrono::steady_clock::time_point now)
+{
+  const std::vector<Device> list = devices();
+  auto isPairedIn = [&list](const std::string &mac)
+  { return std::any_of(list.begin(), list.end(), [&mac](const Device &d) { return d.paired && d.mac == mac; }); };
+  bool orderChanged = false;
+  for (auto it = removing_.begin(); it != removing_.end();)
+  {
+    if (!isPairedIn(it->first))
+      it = removing_.erase(it); // removed
+    else if (now - it->second >= EVICTION_WAIT)
+    {
+      // the removal failed: keep the device as the least recently connected, so the paired limit picks it first
+      connectionOrder_[it->first] = 0;
+      orderChanged = true;
+      it = removing_.erase(it);
+    }
+    else
+      ++it;
+  }
+  // a paired device not seen before (paired since the last update, or before this was tracked) counts as just used
+  for (const Device &d : list)
+    if (d.paired && removing_.count(d.mac) == 0 && connectionOrder_.find(d.mac) == connectionOrder_.end())
+    {
+      connectionOrder_[d.mac] = ++connectionSeq_;
+      orderChanged = true;
+    }
+  if (orderChanged)
+    saveConnectionOrder();
+  enforcePairedLimit(list);
+}
+
 void Bluetooth::updateDeviceLists()
 {
   const std::vector<Device> list = devices();
-  pairedDevicesPtr->set(formatDevices(list, [](const Device &d) { return d.paired; }));
+  std::vector<const Device *> paired;
+  for (const Device &d : list)
+    if (d.paired)
+      paired.push_back(&d);
+  std::stable_sort(paired.begin(), paired.end(), [this](const Device *a, const Device *b)
+                   { return connectionOrderOf(a->mac) > connectionOrderOf(b->mac); });
+  json pairedJson = json::array();
+  for (const Device *d : paired)
+    pairedJson.push_back(deviceJson(d->name, d->mac));
+  pairedDevicesPtr->set(pairedJson);
+
   if (scanning)
-    discoveredDevicesPtr->set(formatDevices(list, [](const Device &d) { return !d.paired; }));
+  {
+    json discovered = json::array();
+    for (const Device &d : list)
+      if (!d.paired)
+        discovered.push_back(deviceJson(d.name, d.mac));
+    discoveredDevicesPtr->set(discovered);
+  }
 }
 
 // Mirrors the connected phone (the one with a BlueALSA A2DP stream) into the connectedDevice element
 void Bluetooth::updateConnectedDevice()
 {
-  connectedMac = streamMac();
-  connectedDevicePtr->set(connectedMac.empty() ? "" : formatDevice(deviceName(connectedMac), connectedMac));
+  const std::string mac = streamMac();
+  if (!mac.empty() && mac != connectedMac)
+    markConnected(mac);
+  connectedMac = mac;
+  connectedDevicePtr->set(connectedMac.empty() ? json::object() : deviceJson(deviceName(connectedMac), connectedMac));
+}
+
+void Bluetooth::loadConnectionOrder()
+{
+  std::ifstream in(CONNECTION_ORDER_FILE);
+  std::string mac;
+  uint64_t seq = 0;
+  while (in >> mac >> seq)
+    if (isValidMac(mac))
+    {
+      connectionOrder_[mac] = seq;
+      connectionSeq_ = std::max(connectionSeq_, seq);
+    }
+}
+
+// Written to a temporary file and renamed, so a power cut leaves the old or the new order, never a partial one
+void Bluetooth::saveConnectionOrder()
+{
+  const std::string tmp = std::string(CONNECTION_ORDER_FILE) + ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::trunc);
+    if (!out)
+      return; // e.g. a host build without access to BlueZ's store: the order is only kept in memory
+    for (const auto &[mac, seq] : connectionOrder_)
+      out << mac << ' ' << seq << '\n';
+    if (!out.flush())
+      return;
+  }
+  std::rename(tmp.c_str(), CONNECTION_ORDER_FILE);
+}
+
+void Bluetooth::markConnected(const std::string &mac)
+{
+  connectionOrder_[mac] = ++connectionSeq_;
+  saveConnectionOrder();
+}
+
+uint64_t Bluetooth::connectionOrderOf(const std::string &mac) const
+{
+  const auto it = connectionOrder_.find(mac);
+  return it == connectionOrder_.end() ? 0 : it->second;
+}
+
+// Keeps at most MAX_PAIRED_DEVICES paired: removes the one that connected least recently, never the connected device.
+// One at a time: the next only once BlueZ has removed the previous (see removing_).
+void Bluetooth::enforcePairedLimit(const std::vector<Device> &devices)
+{
+  if (!removing_.empty())
+    return;
+  size_t pairedCount = 0;
+  const Device *oldest = nullptr;
+  for (const Device &d : devices)
+  {
+    if (!d.paired)
+      continue;
+    ++pairedCount;
+    if (d.mac != connectedMac && (oldest == nullptr || connectionOrderOf(d.mac) < connectionOrderOf(oldest->mac)))
+      oldest = &d;
+  }
+  if (pairedCount <= MAX_PAIRED_DEVICES || oldest == nullptr)
+    return;
+  fprintf(stderr, "[bluez] %zu paired devices (limit %zu): removing the least recently connected, %s (%s)\n",
+          pairedCount, MAX_PAIRED_DEVICES, oldest->name.c_str(), oldest->mac.c_str());
+  removeDevice(oldest->mac);
 }
 
 // Mirrors the connected phone's current track (BlueZ MediaPlayer1) into the track* elements
@@ -440,6 +537,8 @@ void Bluetooth::syncPlayback(std::chrono::steady_clock::time_point now)
     }
     playing = false;
     playPending = false;
+    playLoading = false;
+    trackLoading = false;
     isPlayingPtr->set(false);
     if (playPtr->get())
     {
@@ -459,6 +558,10 @@ void Bluetooth::syncPlayback(std::chrono::steady_clock::time_point now)
       playPending = true;
       playPendingValue = requested;
       statusHoldUntil = now + STATUS_HOLD; // keep the request until the phone has applied it
+      playLoading = true;
+      playLoadingValue = requested;
+      trackLoading = false; // replaced by this command
+      loadingTimeout.restart();
     }
   }
 
@@ -536,9 +639,49 @@ void Bluetooth::handleTrackButtons()
       continue;
     const bool requested = ptr->get();
     ptr->set(false);
-    if (requested && enablePtr->get() && player(connectedMac))
+    const std::optional<Player> phone = player(connectedMac);
+    if (requested && enablePtr->get() && phone)
+    {
       playerCommand(connectedMac, b.second);
+      trackLoading = true;
+      trackLoadingSeq = phone->trackSeq;
+      trackLoadingAt = std::chrono::steady_clock::now();
+      playLoading = false; // replaced by this command
+      // the phone answers next / previous within a second; it ignores e.g. previous on the first track of its queue
+      loadingTimeout.restart(TRACK_COMMAND_TIMEOUT);
+    }
   }
+}
+
+// playbackState: the phone's state, or loading while a command waits for it (see the element)
+void Bluetooth::updatePlaybackState(std::chrono::steady_clock::time_point now)
+{
+  const std::optional<Player> phone = enablePtr->get() ? player(connectedMac) : std::nullopt;
+  if (!phone)
+  {
+    playLoading = false;
+    trackLoading = false;
+  }
+  else
+  {
+    if (playLoading && phone->playing == playLoadingValue)
+      playLoading = false;
+    // a new track, or (previous restarting the track) the phone reporting a position at the start of one
+    if (trackLoading && (phone->trackSeq != trackLoadingSeq || (phone->positionAt > trackLoadingAt && phone->positionMs < 3000)))
+      trackLoading = false;
+  }
+  const PlaybackState actual = !phone ? PlaybackState::Stopped
+                               : phone->playing ? PlaybackState::Playing
+                               : phone->paused ? PlaybackState::Paused
+                                               : PlaybackState::Stopped;
+  bool timedOut = false;
+  const PlaybackState state = loadingTimeout.apply(playLoading || trackLoading ? PlaybackState::Loading : actual, actual, now, timedOut);
+  if (timedOut)
+  {
+    playLoading = false;
+    trackLoading = false;
+  }
+  playbackStatePtr->set(toString(state));
 }
 
 // Two-way sync between the volume element (0-100 %) and the BlueALSA PCM Volume (0-127), and one-way from mute to the
@@ -583,10 +726,12 @@ void Bluetooth::update(bool sensorsOnly, bool refreshVolatileElements)
     lastPairingCodePoll = now;
     pairingCodePtr->set(readPairingCode());
   }
+  trackPairedDevices(now);
   updateConnectedDevice();
   syncVolume();
   handleTrackButtons();
   syncPlayback(now);
+  updatePlaybackState(now);
   {
     const std::optional<Player> phone = player(connectedMac);
     syncPlayerSetting(shufflePtr, shuffleSync, "Shuffle", "alltracks", phone ? phone->shuffle : std::nullopt, now);
@@ -902,7 +1047,8 @@ void Bluetooth::applyProperty(const std::string &path, const std::string &iface,
     Player &p = it->second;
     if (key == "Status")
     {
-      const bool playing = stringOf(value) == "playing";
+      const std::string status = stringOf(value);
+      const bool playing = status == "playing";
       if (playing != p.playing)
       {
         // the position moves only while playing: settle it at the moment of the change
@@ -911,6 +1057,7 @@ void Bluetooth::applyProperty(const std::string &path, const std::string &iface,
         p.positionAt = now;
       }
       p.playing = playing;
+      p.paused = status == "paused";
     }
     else if (key == "Position" && isType(value, G_VARIANT_TYPE_UINT32))
     {
@@ -924,6 +1071,7 @@ void Bluetooth::applyProperty(const std::string &path, const std::string &iface,
     else if (key == "Track" && isType(value, G_VARIANT_TYPE("a{sv}")))
     {
       // the property always carries the complete track: whatever is missing is empty
+      ++p.trackSeq;
       p.title.clear();
       p.artist.clear();
       p.album.clear();
@@ -1093,6 +1241,9 @@ void Bluetooth::stopDiscovery()
 
 void Bluetooth::removeDevice(const std::string &mac)
 {
+  removing_[mac] = std::chrono::steady_clock::now();
+  if (connectionOrder_.erase(mac) != 0)
+    saveConnectionOrder();
   postToBus([this, mac]()
             {
               const std::string adapter = adapterPath();
@@ -1123,6 +1274,13 @@ void Bluetooth::removeUnpairedDevices()
 
 void Bluetooth::removeAllPairedDevices(std::function<void()> done)
 {
+  const auto now = std::chrono::steady_clock::now();
+  for (const Device &d : devices())
+    if (d.paired)
+      removing_[d.mac] = now;
+  connectionOrder_.clear();
+  connectionSeq_ = 0;
+  saveConnectionOrder();
   postToBus([this, done]()
             {
               const std::string adapter = adapterPath();

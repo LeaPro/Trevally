@@ -165,7 +165,7 @@ static void activated_cb(int index, void *user_data)
     if (!source) {
         if (v.checked == BLUETOOTH_PATH) {   /* tapping the enabled source disables it */
             audio_source_set_enabled(BLUETOOTH_PATH, false);
-        } else if (!tile_read_string(BLUETOOTH_PATH, "connectedDevice").empty()) {
+        } else if (!bluetooth_connected_device().mac.empty()) {
             audio_source_set_enabled(BLUETOOTH_PATH, true);
         } else {
             no_device_page_open();

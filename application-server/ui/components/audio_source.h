@@ -105,4 +105,17 @@ std::vector<const AudioSource *> audio_source_streaming_sources();
  *  (Elements written over the websocket are not subject to this.) No-op for a path that is not a source. */
 void audio_source_set_enabled(const std::string &path, bool enabled);
 
+/** A Bluetooth device as /bluetooth reports it ({"name", "mac"} in pairedDevices, discoveredDevices, connectedDevice). */
+struct BluetoothDevice {
+    std::string name;
+    std::string mac;   /* "AA:BB:CC:DD:EE:FF" */
+    bool operator==(const BluetoothDevice &o) const { return name == o.name && mac == o.mac; }
+};
+
+/** The devices of a /bluetooth device list element ("pairedDevices" or "discoveredDevices"), in its order. */
+std::vector<BluetoothDevice> bluetooth_device_list(const char *elementName);
+
+/** The connected Bluetooth device; name and mac are empty when none is connected. */
+BluetoothDevice bluetooth_connected_device();
+
 #endif /* AUDIO_SOURCE_H */

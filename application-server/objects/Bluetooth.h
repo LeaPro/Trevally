@@ -1,6 +1,7 @@
 #pragma once
 #include <object.h>
 #include "AlbumArtLookup.h"
+#include "PlaybackState.h"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -33,10 +34,8 @@ public:
   using LeafObject::update;
   void update(bool sensorsOnly = false, bool refreshVolatileElements = false) override;
 
-  // Device strings have the form "Name (AA:BB:CC:DD:EE:FF)" (connectedDevice, and each entry of pairedDevices / discoveredDevices)
-  static bool isValidMac(const std::string &mac);
-  static std::string formatDevice(const std::string &name, const std::string &mac);
-  static bool parseDevice(const std::string &device, std::string &name, std::string &mac); // false if not in the form above
+  static bool isValidMac(const std::string &mac);    // true for "AA:BB:CC:DD:EE:FF"
+  static constexpr size_t MAX_PAIRED_DEVICES = 50;   // pairing more forgets the least recently connected device
 private:
   struct Device
   {
@@ -49,6 +48,8 @@ private:
   {
     std::string mac;
     bool playing = false;
+    bool paused = false;                           // the phone reports "paused" (rather than stopped)
+    uint32_t trackSeq = 0;                         // counts the Track updates, so a change of track shows even without metadata changes
     std::string title, artist, album;
     uint32_t durationMs = 0;                       // length of the current track, 0 when the phone doesn't say
     std::optional<bool> shuffle, repeat;           // the phone's shuffle / repeat settings (any mode but "off"); unset when it does not report them
@@ -81,8 +82,7 @@ private:
   };
 
   // ---- element handling (main thread) ----
-  template <typename Predicate>
-  static std::string formatDevices(const std::vector<Device> &devices, Predicate keep);
+  static json deviceJson(const std::string &name, const std::string &mac); // {"name": ..., "mac": ...}
   void syncExternalPairing(std::chrono::steady_clock::time_point now);
   void handleScan(std::chrono::steady_clock::time_point now);
   void handleRemoveDevice();
@@ -92,10 +92,17 @@ private:
   void syncService(std::chrono::steady_clock::time_point now);
   void updateDeviceLists();
   void updateConnectedDevice();
+  // ---- paired device limit: the order in which devices last connected (main thread) ----
+  void loadConnectionOrder();
+  void saveConnectionOrder();
+  void markConnected(const std::string &mac);      // mac is now the most recently connected device
+  void trackPairedDevices(std::chrono::steady_clock::time_point now);
+  void enforcePairedLimit(const std::vector<Device> &devices);
   void updateTrackMetadata();
   void updateAlbumArt();
   void syncVolume();
   void syncPlayback(std::chrono::steady_clock::time_point now);
+  void updatePlaybackState(std::chrono::steady_clock::time_point now);
   void syncPlayerSetting(const std::shared_ptr<BoolControl> &ptr, SettingSync &sync, const char *property, const char *onValue,
                          std::optional<bool> phoneValue, std::chrono::steady_clock::time_point now);
   void handleTrackButtons();
@@ -167,9 +174,9 @@ private:
   std::shared_ptr<StringControl> requestConnectPtr;
   std::shared_ptr<UInt32Control> volumePtr;
   std::shared_ptr<BoolControl> mutePtr;
-  std::shared_ptr<StringSensor> pairedDevicesPtr;
-  std::shared_ptr<StringSensor> discoveredDevicesPtr;
-  std::shared_ptr<StringSensor> connectedDevicePtr;
+  std::shared_ptr<JsonSensor> pairedDevicesPtr;
+  std::shared_ptr<JsonSensor> discoveredDevicesPtr;
+  std::shared_ptr<JsonSensor> connectedDevicePtr;
   std::shared_ptr<StringSensor> pairingCodePtr;
   std::shared_ptr<StringSensor> trackTitlePtr;
   std::shared_ptr<StringSensor> trackArtistPtr;
@@ -180,6 +187,7 @@ private:
   std::shared_ptr<UInt32Sensor> trackPositionPtr;
   std::shared_ptr<BoolControl> enablePtr;
   std::shared_ptr<BoolSensor> isPlayingPtr;
+  std::shared_ptr<StringSensor> playbackStatePtr;
   std::shared_ptr<BoolControl> playPtr;
   std::shared_ptr<BoolControl> nextPtr;
   std::shared_ptr<BoolControl> previousPtr;
@@ -198,6 +206,12 @@ private:
   bool playPending = false;                  // a play/pause command was sent and the phone has not applied it yet
   bool playPendingValue = false;             // what that command asked for
   std::chrono::steady_clock::time_point statusHoldUntil{}; // after a play/pause command, ignore the phone's state until it had time to apply it
+  bool playLoading = false;                  // a play/pause command is waiting for the phone (playbackState loading)
+  bool playLoadingValue = false;             // what that command asked for
+  bool trackLoading = false;                 // a next/previous command is waiting for the phone's new track (playbackState loading)
+  uint32_t trackLoadingSeq = 0;              // the phone's trackSeq when that command was sent
+  std::chrono::steady_clock::time_point trackLoadingAt{}; // when it was sent
+  LoadingTimeout loadingTimeout;
   SettingSync shuffleSync, repeatSync;
   bool scanning = false;                     // scan requested and not ended yet
   bool discoveryConfirmed = false;           // BlueZ reported that discovery is running since the scan was requested
@@ -205,4 +219,11 @@ private:
   std::chrono::steady_clock::time_point pairingUntil{};   // end of the window in which a requestConnect may pair (adapter must be bondable)
   std::chrono::steady_clock::time_point lastPairableSet{};
   std::chrono::steady_clock::time_point lastPairingCodePoll{};
+  // Connection order of the paired devices: MAC -> sequence number of its last connection (or of its pairing, when it has
+  // not connected since), higher is more recent. Kept with BlueZ's bond store (see CONNECTION_ORDER_FILE).
+  std::map<std::string, uint64_t> connectionOrder_;
+  uint64_t connectionSeq_ = 0;                     // highest sequence number handed out
+  // Devices whose removal was requested, until BlueZ no longer lists them as paired (or EVICTION_WAIT has passed)
+  std::map<std::string, std::chrono::steady_clock::time_point> removing_;
+  uint64_t connectionOrderOf(const std::string &mac) const; // 0 when unknown
 };

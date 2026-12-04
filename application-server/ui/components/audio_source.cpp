@@ -32,12 +32,46 @@ static bool has_text(const char *leafPath, const char *elementName)
     return !read_text(leafPath, elementName).empty();
 }
 
+/* The element's JSON value; null when it does not exist or is not a JSON element. */
+static json read_json(const char *leafPath, const char *elementName)
+{
+    auto element = std::dynamic_pointer_cast<JsonElement>(root->elementFromPath(std::string(leafPath) + "/" + elementName));
+    return element ? element->get() : json();
+}
+
+static bool device_from_json(const json &j, BluetoothDevice &device)
+{
+    if (!j.is_object() || !j.contains("mac") || !j["mac"].is_string()) return false;
+    device.mac  = j["mac"].get<std::string>();
+    device.name = j.contains("name") && j["name"].is_string() ? j["name"].get<std::string>() : device.mac;
+    return !device.mac.empty();
+}
+
+std::vector<BluetoothDevice> bluetooth_device_list(const char *elementName)
+{
+    std::vector<BluetoothDevice> devices;
+    const json list = read_json("/bluetooth", elementName);
+    if (!list.is_array()) return devices;
+    for (const json &entry : list) {
+        BluetoothDevice d;
+        if (device_from_json(entry, d)) devices.push_back(d);
+    }
+    return devices;
+}
+
+BluetoothDevice bluetooth_connected_device()
+{
+    BluetoothDevice d;
+    if (!device_from_json(read_json("/bluetooth", "connectedDevice"), d)) d = BluetoothDevice();
+    return d;
+}
+
 /* Bluetooth: red when the bluetooth service is stopped, green when a device is connected, yellow when devices are paired. */
 static AudioSourceState bluetooth_state(const char *path)
 {
     if (!tile_read_bool(path, "serviceRunning")) return AUDIO_SOURCE_RED;
-    if (has_text(path, "connectedDevice")) return AUDIO_SOURCE_GREEN;
-    if (has_text(path, "pairedDevices"))   return AUDIO_SOURCE_YELLOW;
+    if (!bluetooth_connected_device().mac.empty()) return AUDIO_SOURCE_GREEN;
+    if (!bluetooth_device_list("pairedDevices").empty()) return AUDIO_SOURCE_YELLOW;
     return AUDIO_SOURCE_GRAY;
 }
 

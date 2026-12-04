@@ -117,33 +117,6 @@ struct PairedDevice
     bool        connected = false;
 };
 
-/* Parses "Name (AA:BB:CC:DD:EE:FF), Name2 (11:22:...)" without splitting on commas inside names. */
-static std::vector<PairedDevice> parse_paired_devices(const std::string &list)
-{
-    std::vector<PairedDevice> devices;
-    size_t start = 0;
-    for (size_t i = start; i + 19 <= list.size(); i++)
-    {
-        if (list[i] != '(' || list[i + 18] != ')') continue;
-        bool isMac = true;
-        for (int k = 0; k < 17 && isMac; k++)
-        {
-            const char c = list[i + 1 + k];
-            isMac = (k % 3 == 2) ? c == ':' : isxdigit((unsigned char)c) != 0;
-        }
-        if (!isMac) continue;
-
-        std::string name = list.substr(start, i - start);
-        while (!name.empty() && name.back() == ' ') name.pop_back();
-        devices.push_back({name, list.substr(i + 1, 17), false});
-
-        start = i + 19;
-        if (list.compare(start, 2, ", ") == 0) start += 2;
-        i = start - 1;   /* loop increment lands on start */
-    }
-    return devices;
-}
-
 static std::string devicesPageTitle;
 
 /* Paired:   list of paired devices; activating a row connects to it (Edit in the header).
@@ -156,8 +129,8 @@ struct DevicesView
 {
     DevicesMode               mode = DevicesMode::Paired;
     lv_obj_t                 *picker = nullptr;
-    std::string               list;         /* raw strings the rows were built from */
-    std::string               connected;
+    std::vector<BluetoothDevice> list;      /* the element's devices the rows were built from */
+    std::string               connectedMac;
     std::vector<PairedDevice> devices;
     bool                      done = false; /* a row was activated and the page is closing */
     std::string               pendingMac;   /* a connection to this device was requested here; Bluetooth is enabled once it is up */
@@ -165,10 +138,15 @@ struct DevicesView
     uint32_t                  pendingAt = 0;
     lv_obj_t                 *toast = nullptr;   /* failure message at the bottom of the page (Paired mode) */
     uint32_t                  toastAt = 0;
+    uint32_t                  openedAt = 0;              /* Discover: when the page (and its scan) started */
+    bool                      awaitingFreshScan = false; /* Discover: the element may still hold the previous scan's devices */
+    bool                      searching = false;         /* Discover: the empty list reads "Searching..." */
 };
 
 static const uint32_t CONNECT_WAIT_MS = 30000;   /* give up waiting for a requested connection */
 static const uint32_t TOAST_MS        = 4000;
+static const uint32_t SEARCHING_MS    = 10000;   /* an empty Discover list reads "Searching..." this long (a discovery round) */
+static const uint32_t STALE_SCAN_MS   = 2000;    /* longest wait for the new scan to clear the previous one's devices */
 
 static void bluetooth_connected_enable()
 {
@@ -181,29 +159,38 @@ static std::string lower(std::string s)
     return s;
 }
 
-/* MAC of the "Name (MAC)" a device element holds; empty if none. */
-static std::string device_mac(const std::string &device)
+static void read_devices_elements(DevicesMode mode, std::vector<BluetoothDevice> &list, std::string &connectedMac)
 {
-    const std::vector<PairedDevice> parsed = parse_paired_devices(device);
-    return parsed.empty() ? std::string() : parsed[0].mac;
+    list         = bluetooth_device_list(mode == DevicesMode::Discover ? "discoveredDevices" : "pairedDevices");
+    connectedMac = mode == DevicesMode::Discover ? std::string() : bluetooth_connected_device().mac;
 }
 
-static void read_devices_elements(DevicesMode mode, std::string &list, std::string &connected)
+/* Discover: starting a scan empties discoveredDevices, but only on the server's next update, so until then the element
+ * still lists the previous scan's devices. They are not shown: the list counts once it has been cleared (or after
+ * STALE_SCAN_MS, in case a scan was already running and so never clears). */
+static void drop_previous_scan(DevicesView &v, std::vector<BluetoothDevice> &list)
 {
-    list      = tile_read_string("/bluetooth", mode == DevicesMode::Discover ? "discoveredDevices" : "pairedDevices");
-    connected = mode == DevicesMode::Discover ? std::string("-") : tile_read_string("/bluetooth", "connectedDevice");
+    if (!v.awaitingFreshScan) return;
+    if (list.empty() || lv_tick_elaps(v.openedAt) > STALE_SCAN_MS)
+        v.awaitingFreshScan = false;
+    else
+        list.clear();
+}
+
+static bool is_searching(const DevicesView &v, const std::vector<BluetoothDevice> &list)
+{
+    return v.mode == DevicesMode::Discover && list.empty() && lv_tick_elaps(v.openedAt) < SEARCHING_MS;
 }
 
 /* Connected device first (like a phone's Bluetooth list), the rest alphabetical, so rows
- * don't jump around when bluetoothctl changes its output order. */
-static void load_devices(DevicesView &v, const std::string &list, const std::string &connected)
+ * don't jump around when the list's order changes. */
+static void load_devices(DevicesView &v, const std::vector<BluetoothDevice> &list, const std::string &connectedMac)
 {
-    v.list      = list;
-    v.connected = connected;
-    v.devices   = list == "-" ? std::vector<PairedDevice>{} : parse_paired_devices(list);
-    const std::string connectedMac = device_mac(connected);
-    for (PairedDevice &d : v.devices)
-        d.connected = !connectedMac.empty() && d.mac == connectedMac;
+    v.list         = list;
+    v.connectedMac = connectedMac;
+    v.devices.clear();
+    for (const BluetoothDevice &d : list)
+        v.devices.push_back({d.name, d.mac, !connectedMac.empty() && d.mac == connectedMac});
     std::stable_sort(v.devices.begin(), v.devices.end(),
                      [](const PairedDevice &a, const PairedDevice &b)
                      {
@@ -219,8 +206,9 @@ static std::vector<picker_wheel_item_t> make_device_items(const DevicesView &v)
     for (size_t i = 0; i < items.size(); i++)
     {
         items[i].primary_text       = !v.devices.empty() ? v.devices[i].name.c_str()
-                                    : v.mode == DevicesMode::Discover ? "No devices found"
-                                                                      : "No paired devices";
+                                    : v.mode != DevicesMode::Discover ? "No paired devices"
+                                    : v.searching ? "Searching..."
+                                                  : "No devices found";
         items[i].primary_text_align = LV_TEXT_ALIGN_CENTER;
         items[i].accessory = (!v.devices.empty() && v.devices[i].connected)
                                  ? PICKER_WHEEL_ITEM_ACCESSORY_CHECK
@@ -235,7 +223,7 @@ static void refresh_devices_view(DevicesView &v)
 {
     if (!v.pendingMac.empty())
     {
-        if (device_mac(tile_read_string("/bluetooth", "connectedDevice")) == v.pendingMac)
+        if (bluetooth_connected_device().mac == v.pendingMac)
         {
             v.pendingMac.clear();
             bluetooth_connected_enable();
@@ -255,16 +243,20 @@ static void refresh_devices_view(DevicesView &v)
     if (v.toast && !lv_obj_has_flag(v.toast, LV_OBJ_FLAG_HIDDEN) && lv_tick_elaps(v.toastAt) > TOAST_MS)
         lv_obj_add_flag(v.toast, LV_OBJ_FLAG_HIDDEN);
 
-    std::string list, connected;
-    read_devices_elements(v.mode, list, connected);
-    if (list == v.list && connected == v.connected) return;
+    std::vector<BluetoothDevice> list;
+    std::string connectedMac;
+    read_devices_elements(v.mode, list, connectedMac);
+    drop_previous_scan(v, list);
+    const bool searching = is_searching(v, list);
+    if (list == v.list && connectedMac == v.connectedMac && searching == v.searching) return;
 
     const int selected = picker_wheel_get_selected(v.picker);
     std::string selectedMac;
     if (selected >= 0 && selected < (int)v.devices.size())
         selectedMac = v.devices[selected].mac;
 
-    load_devices(v, list, connected);
+    load_devices(v, list, connectedMac);
+    v.searching = searching;
 
     int newSelected = selected < 0 ? 0 : selected;
     for (size_t i = 0; i < v.devices.size(); i++)
@@ -482,7 +474,7 @@ static void pairing_page_open(const PairedDevice &dev)
             ctx->codeGone   = true;
             ctx->codeGoneAt = lv_tick_get();
         }
-        const bool connected = device_mac(tile_read_string("/bluetooth", "connectedDevice")) == ctx->mac;
+        const bool connected = bluetooth_connected_device().mac == ctx->mac;
         const bool timedOut  = lv_tick_elaps(ctx->openedAt) > PAIRING_PAGE_TIMEOUT_MS;
         const bool gone      = ctx->codeGone && lv_tick_elaps(ctx->codeGoneAt) > PAIRING_CODE_GONE_WAIT_MS;
         if (connected || timedOut || gone)
@@ -519,7 +511,7 @@ static void devices_activated_cb(int index, void *user_data)
     if (v.mode == DevicesMode::Paired)
     {
         /* stays on the page; the check follows connectedDevice once the connection is up (or goes away on disconnect) */
-        if (device_mac(tile_read_string("/bluetooth", "connectedDevice")) == dev.mac)
+        if (bluetooth_connected_device().mac == dev.mac)
         {
             v.pendingMac.clear();
             tile_set_bool("/bluetooth", "disconnectDevice", true);
@@ -565,9 +557,14 @@ static void bluetooth_devices_open(DevicesMode mode)
 {
     auto view = std::make_shared<DevicesView>();
     view->mode = mode;
-    std::string list, connected;
-    read_devices_elements(mode, list, connected);
-    load_devices(*view, list, connected);
+    view->openedAt = lv_tick_get();
+    view->awaitingFreshScan = mode == DevicesMode::Discover;
+    std::vector<BluetoothDevice> list;
+    std::string connectedMac;
+    read_devices_elements(mode, list, connectedMac);
+    drop_previous_scan(*view, list);
+    view->searching = is_searching(*view, list);
+    load_devices(*view, list, connectedMac);
 
     nav_page_t page = nav_screen_create();
     const header_slot_t back = {true, UI_ICON_ARROW_BACK, nav_back_cb, nullptr};
@@ -663,8 +660,7 @@ void tile_bluetooth_volume_open(const std::string &name, const std::string &bind
 
     level_gauge_create(page.screen, "/bluetooth", "volume");
     source_enable_control_create(page.screen, page.focus, "/bluetooth", []() {
-        const std::vector<PairedDevice> connected = parse_paired_devices(tile_read_string("/bluetooth", "connectedDevice"));
-        return connected.empty() ? std::string() : connected[0].name;
+        return bluetooth_connected_device().name;
     });
 
     lv_obj_add_event_cb(page.focus, bluetooth_page_key_cb, LV_EVENT_KEY, NULL);

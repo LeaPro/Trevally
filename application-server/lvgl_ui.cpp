@@ -130,10 +130,9 @@ static std::string brightnessText()
 
 static std::string bluetoothText()
 {
-  // connectedDevice is "Name (MAC)"; only the name is shown
-  const std::string device = tile_read_string("/bluetooth", "connectedDevice");
-  std::string name, mac;
-  return Bluetooth::parseDevice(device, name, mac) ? name : device;
+  // name of the connected device, "-" when none
+  const BluetoothDevice device = bluetooth_connected_device();
+  return device.mac.empty() ? "-" : device.name;
 }
 
 // Name of the enabled streaming service, "-" when none is.
